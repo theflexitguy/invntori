@@ -8,8 +8,8 @@ import {
   type InventoryImportRow,
 } from "@/lib/bulk-import";
 
-const admin = { isAdmin: true, isManager: false };
-const manager = { isAdmin: false, isManager: true, managePermissions: ["employees"] as never };
+const admin = { uid: "a", isAdmin: true, isManager: false, managePermissions: [] };
+const manager = { uid: "m", isAdmin: false, isManager: true, managePermissions: [] };
 
 const emp = (over: Partial<EmployeeImportRow> = {}): EmployeeImportRow => ({
   name: "Ann", email: "ann@x.com", role: "employee", customFields: {}, ...over,

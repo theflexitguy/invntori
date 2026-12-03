@@ -8,6 +8,7 @@ import { useRouter, useParams } from "next/navigation";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { can } from "@/lib/permissions";
+import { assignUnitCosts, purchaseOrderTotal } from "@/lib/inventory-logic";
 import { Spinner } from "@/components/ui/Spinner";
 import { NavBarRight } from "@/components/layout/NavBarSlot";
 import {
@@ -129,8 +130,10 @@ export default function EditPurchaseOrderPage() {
           .sort((a, b) => a.name.localeCompare(b.name))
       );
 
+      let headerItems: unknown;
       if (poSnap.exists()) {
         const raw = poSnap.data();
+        headerItems = raw.items;
         // Guard: only allow editing pending orders
         const status = (raw.status as string | undefined) ?? "Pending";
         if (!["Pending", "pending"].includes(status)) {
@@ -148,14 +151,15 @@ export default function EditPurchaseOrderPage() {
         }
       }
 
-      const loadedLines: LineItem[] = linesSnap.docs.map((d) => ({
+      const costs = assignUnitCosts(headerItems, linesSnap.docs.map((d) => ({ productID: String(d.data().productID ?? "") })));
+      const loadedLines: LineItem[] = linesSnap.docs.map((d, idx) => ({
         key: nextKey++,
         firestoreID: d.id,
         productID: d.data().productID as string ?? "",
         productName: d.data().productName as string ?? "",
         quantity: String(d.data().qtyOrdered ?? 1),
         unit: d.data().unit as string ?? "",
-        unitCost: "",
+        unitCost: costs[idx] !== undefined ? String(costs[idx]) : "",
       }));
       setItems(loadedLines.length > 0 ? loadedLines : [blankItem()]);
       setLoading(false);
@@ -215,6 +219,8 @@ export default function EditPurchaseOrderPage() {
       // Build items[] array for web fast-display
       const itemsArray = mapped.map(({ firestoreID: _fid, ...rest }) => rest);
 
+      const total = purchaseOrderTotal(mapped);
+
       // Header update
       const headerUpdate: Record<string, unknown> = {
         vendorName: vendorName.trim(),
@@ -223,6 +229,7 @@ export default function EditPurchaseOrderPage() {
         warehouseName: wh?.name ?? "",
         notes: notes.trim(),
         items: itemsArray,
+        totalCost: total > 0 ? total : deleteField(),
         updatedAt: serverTimestamp(),
         ...(hasExpectedDate && expectedDate
           ? { expectedDate: new Date(expectedDate) }

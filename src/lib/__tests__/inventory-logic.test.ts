@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   applyBulkAction,
+  assignUnitCosts,
+  purchaseOrderTotal,
   autoMatchChemical,
   computeValuation,
   isOpenPO,
@@ -269,5 +271,27 @@ describe("runFieldRoutesAudit", () => {
     expect(linkedFieldRoutesIDs({ fieldroutesEmployeeIDs: [1, 2] })).toEqual([1, 2]);
     expect(linkedFieldRoutesIDs({ fieldroutesEmployeeID: 9 })).toEqual([9]);
     expect(linkedFieldRoutesIDs({})).toEqual([]);
+  });
+});
+
+describe("purchase order prices on edit", () => {
+  it("loads saved unit costs from the header items onto matching lines", () => {
+    const header = [
+      { productID: "a", quantity: 2, unitCost: 3.5 },
+      { productID: "b", quantity: 1 },
+      { productID: "a", quantity: 1, unitCost: 4 },
+    ];
+    expect(assignUnitCosts(header, [{ productID: "a" }, { productID: "b" }, { productID: "a" }, { productID: "z" }])).toEqual([
+      3.5,
+      undefined,
+      4,
+      undefined,
+    ]);
+    expect(assignUnitCosts(undefined, [{ productID: "a" }])).toEqual([undefined]);
+  });
+
+  it("recomputes the header total from priced items", () => {
+    expect(purchaseOrderTotal([{ quantity: 2, unitCost: 3.5 }, { quantity: 4 }, { quantity: 1, unitCost: 4 }])).toBe(11);
+    expect(purchaseOrderTotal([{ quantity: 2 }])).toBe(0);
   });
 });

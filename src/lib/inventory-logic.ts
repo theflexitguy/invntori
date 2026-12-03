@@ -321,3 +321,27 @@ export function autoMatchChemical<P extends { id: string; name: string; linkedCh
   };
   return search(products.filter((p) => p.linkedChemID == null)) ?? search(products);
 }
+
+/**
+ * Prices live on the header's `items` array (lines don't store them). Match
+ * each line to the first unused header entry for its product so editing an
+ * order starts from the saved prices.
+ */
+export function assignUnitCosts(headerItems: unknown, lines: { productID: string }[]): (number | undefined)[] {
+  const pool = (Array.isArray(headerItems) ? headerItems : []).map((raw) => {
+    const item = (raw ?? {}) as { productID?: unknown; unitCost?: unknown };
+    const cost = typeof item.unitCost === "number" && Number.isFinite(item.unitCost) ? item.unitCost : undefined;
+    return { productID: String(item.productID ?? ""), cost, used: false };
+  });
+  return lines.map((line) => {
+    const match = pool.find((p) => !p.used && p.productID === line.productID);
+    if (!match) return undefined;
+    match.used = true;
+    return match.cost;
+  });
+}
+
+/** Header total for an order's priced items; 0 when nothing is priced. */
+export function purchaseOrderTotal(items: { quantity: number; unitCost?: number }[]): number {
+  return items.reduce((sum, i) => sum + (i.unitCost ?? 0) * i.quantity, 0);
+}
