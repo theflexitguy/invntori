@@ -9,7 +9,6 @@ import {
   increment,
   runTransaction,
   serverTimestamp,
-  writeBatch,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
@@ -137,28 +136,30 @@ export function ReceiveOrderSheet({ orderID, onClose, onDone }: { orderID: strin
     setPosting(true);
     setError("");
     try {
-      const batch = writeBatch(db);
-      batch.set(doc(collection(poRef, "receipts")), {
-        createdAt: serverTimestamp(),
-        actorUID: user.uid,
-        actorName,
-        type: "Cancelled",
-        statusAfter: "Cancelled",
-        reason: reason.trim(),
-        companyID: cid,
-        lines: {},
+      await runTransaction(db, async (tx) => {
+        const po = await tx.get(poRef);
+        if (!po.exists() || !isOpenPO(po.data().status)) throw new Error(`This order is ${normalizePOStatus(po.data()?.status)}.`);
+        tx.set(doc(collection(poRef, "receipts")), {
+          createdAt: serverTimestamp(),
+          actorUID: user.uid,
+          actorName,
+          type: "Cancelled",
+          statusAfter: "Cancelled",
+          reason: reason.trim(),
+          companyID: cid,
+          lines: {},
+        });
+        tx.update(poRef, {
+          status: "Cancelled",
+          cancelledAt: serverTimestamp(),
+          cancelledByUID: user.uid,
+          cancelledByName: actorName,
+          cancelledReason: reason.trim(),
+        });
       });
-      batch.update(poRef, {
-        status: "Cancelled",
-        cancelledAt: serverTimestamp(),
-        cancelledByUID: user.uid,
-        cancelledByName: actorName,
-        cancelledReason: reason.trim(),
-      });
-      await batch.commit();
       onDone();
-    } catch {
-      setError("Failed to cancel the order.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cancel the order.");
       setPosting(false);
     }
   }

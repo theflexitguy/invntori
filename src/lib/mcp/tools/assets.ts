@@ -330,13 +330,20 @@ export const assetTools: McpTool[] = [
     },
     capability: "equipmentRepairs.manage",
     handler: async (args, ctx) => {
-      const repair = await requireDoc(ctx, "equipmentRepairs", reqString(args, "repairID"), "Repair");
-      if (CLOSED_REPAIR.has(String(repair.get("status")))) throw new ToolError(`Repair is already ${repair.get("status")}.`);
+      const repairID = reqString(args, "repairID");
       const note = optString(args, "note");
       if (!note) throw new ToolError("A response note is required to deny a repair request.");
-      const now = Timestamp.now();
-      await repair.ref.update({ status: "rejected", reviewedAt: now, reviewedByName: ctx.caller.name, responseNote: note, resolvedAt: now });
-      return { repairID: repair.id, status: "rejected" };
+      const ref = ctx.company.collection("equipmentRepairs").doc(repairID);
+      await ctx.db.runTransaction(async (tx) => {
+        const repair = await tx.get(ref);
+        if (!repair.exists) throw new ToolError("Repair not found.");
+        const status = String(repair.get("status"));
+        // Approval already set the equipment to inRepair, so only a reported repair can be denied here.
+        if (status !== "reported") throw new ToolError(`Only reported repairs can be denied (this one is ${status}).`);
+        const now = Timestamp.now();
+        tx.update(ref, { status: "rejected", reviewedAt: now, reviewedByName: ctx.caller.name, responseNote: note, resolvedAt: now });
+      });
+      return { repairID, status: "rejected" };
     },
   },
   {

@@ -9,9 +9,23 @@ import { docOut, requireDoc, requireWarehouse, visibleWarehouses } from "@/lib/m
 const BULK_ACTIONS: readonly BulkAction[] = ["Add", "Subtract", "Set"];
 const MAX_BULK_CHANGES = 400;
 
-async function retiredProductIDs(ctx: ToolContext): Promise<Set<string>> {
-  const snap = await ctx.company.collection("products").where("isRetired", "==", true).get();
-  return new Set(snap.docs.map((d) => d.id));
+export function isLowStock(quantity: number, reorderThreshold: number): boolean {
+  return reorderThreshold > 0 && quantity <= reorderThreshold;
+}
+
+/** Reorder thresholds live on catalog products (as the web inventory page and iOS read them), not on stock docs. */
+async function productCatalog(ctx: ToolContext): Promise<{ retired: Set<string>; thresholds: Map<string, number> }> {
+  const snap = await ctx.company.collection("products").get();
+  const retired = new Set<string>();
+  const thresholds = new Map<string, number>();
+  for (const d of snap.docs) {
+    if (d.get("isRetired") === true) retired.add(d.id);
+    else {
+      const t = d.get("reorderThreshold");
+      thresholds.set(d.id, typeof t === "number" ? t : 0);
+    }
+  }
+  return { retired, thresholds };
 }
 
 async function addProductToAllWarehouses(ctx: ToolContext, productID: string, product: Record<string, unknown>) {
@@ -57,19 +71,16 @@ export const inventoryTools: McpTool[] = [
     handler: async (args, ctx) => {
       const warehouseID = optString(args, "warehouseID");
       const warehouses = warehouseID ? [await requireWarehouse(ctx, warehouseID)] : await visibleWarehouses(ctx);
-      const retired = await retiredProductIDs(ctx);
+      const { retired, thresholds } = await productCatalog(ctx);
       const lowOnly = optBool(args, "lowStockOnly") === true;
       const out = [];
       for (const wh of warehouses) {
         const inv = await wh.ref.collection("inventory").get();
         const items = inv.docs
           .filter((d) => !retired.has(d.id))
-          .map(docOut)
-          .filter((i) => {
-            if (!lowOnly) return true;
-            const threshold = Number(i.reorderThreshold ?? 0);
-            return threshold > 0 && Number(i.quantity ?? 0) <= threshold;
-          });
+          .map((d) => ({ item: { ...docOut(d), reorderThreshold: thresholds.get(d.id) ?? 0 }, quantity: Number(d.get("quantity") ?? 0) }))
+          .filter(({ item, quantity }) => !lowOnly || isLowStock(quantity, item.reorderThreshold))
+          .map(({ item }) => item);
         out.push({ warehouseID: wh.id, warehouseName: wh.get("name") ?? "", items });
       }
       return { warehouses: out };

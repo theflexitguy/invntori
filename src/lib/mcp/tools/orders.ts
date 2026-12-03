@@ -236,30 +236,34 @@ export const orderTools: McpTool[] = [
     },
     capability: "purchaseOrders.cancel",
     handler: async (args, ctx) => {
-      const po = await requireDoc(ctx, "purchaseOrders", reqString(args, "purchaseOrderID"), "Purchase order");
-      if (!isOpenPO(po.get("status"))) throw new ToolError(`This order is ${normalizePOStatus(po.get("status"))}.`);
+      const purchaseOrderID = reqString(args, "purchaseOrderID");
       const reason = optString(args, "reason");
       if (!reason) throw new ToolError("A cancellation reason is required.");
-      const batch = ctx.db.batch();
-      batch.set(po.ref.collection("receipts").doc(), {
-        createdAt: FieldValue.serverTimestamp(),
-        actorUID: ctx.caller.uid,
-        actorName: ctx.caller.name,
-        type: "Cancelled",
-        statusAfter: "Cancelled",
-        reason,
-        companyID: ctx.caller.companyID,
-        lines: {},
+      const poRef = ctx.company.collection("purchaseOrders").doc(purchaseOrderID);
+      // The open check and the writes share a transaction so a receipt that completes the order first wins.
+      await ctx.db.runTransaction(async (tx) => {
+        const po = await tx.get(poRef);
+        if (!po.exists) throw new ToolError("Purchase order not found.");
+        if (!isOpenPO(po.get("status"))) throw new ToolError(`This order is ${normalizePOStatus(po.get("status"))}.`);
+        tx.set(poRef.collection("receipts").doc(), {
+          createdAt: FieldValue.serverTimestamp(),
+          actorUID: ctx.caller.uid,
+          actorName: ctx.caller.name,
+          type: "Cancelled",
+          statusAfter: "Cancelled",
+          reason,
+          companyID: ctx.caller.companyID,
+          lines: {},
+        });
+        tx.update(poRef, {
+          status: "Cancelled",
+          cancelledAt: FieldValue.serverTimestamp(),
+          cancelledByUID: ctx.caller.uid,
+          cancelledByName: ctx.caller.name,
+          cancelledReason: reason,
+        });
       });
-      batch.update(po.ref, {
-        status: "Cancelled",
-        cancelledAt: FieldValue.serverTimestamp(),
-        cancelledByUID: ctx.caller.uid,
-        cancelledByName: ctx.caller.name,
-        cancelledReason: reason,
-      });
-      await batch.commit();
-      return { purchaseOrderID: po.id, status: "Cancelled" };
+      return { purchaseOrderID, status: "Cancelled" };
     },
   },
 
