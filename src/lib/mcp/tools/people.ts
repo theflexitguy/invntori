@@ -8,6 +8,7 @@ import {
   sessionFromEmployee,
   type EmployeeForm,
 } from "@/lib/employee-records";
+import { provisionEmployee, recordsFailureMessage } from "@/lib/employee-provisioning";
 import { optBool, optInt, optRecord, optString, optStringArray, reqString, schema, toPlain } from "@/lib/mcp/args";
 import { ToolError, type McpTool, type ToolArgs, type ToolContext } from "@/lib/mcp/types";
 
@@ -154,20 +155,29 @@ export const peopleTools: McpTool[] = [
         fieldroutesEmployeeID: optInt(args, "fieldroutesEmployeeID") ?? null,
       };
 
-      let uid: string;
-      try {
-        uid = (await ctx.auth().createUser({ email: form.email.toLowerCase(), password, displayName: form.name })).uid;
-      } catch (err) {
-        const code = (err as { code?: string }).code ?? "";
+      let data: Record<string, unknown> = {};
+      const result = await provisionEmployee({
+        createAccount: async () => {
+          const { uid } = await ctx.auth().createUser({ email: form.email.toLowerCase(), password, displayName: form.name });
+          return { uid, remove: () => ctx.auth().deleteUser(uid) };
+        },
+        writeRecords: async (uid) => {
+          data = newEmployeeDoc(form, ctx.caller, { uid, companyID: ctx.caller.companyID });
+          const batch = ctx.db.batch();
+          batch.set(ctx.company.collection("Employees").doc(uid), data);
+          batch.set(ctx.db.collection("userCompanyIndex").doc(uid), { companyID: ctx.caller.companyID, updatedAt: Timestamp.now() }, { merge: true });
+          await batch.commit();
+        },
+      });
+      if (!result.ok) {
+        if (result.stage === "records") throw new ToolError(`Employee not created: ${recordsFailureMessage(result)}.`);
+        const code = (result.error as { code?: string } | null)?.code ?? "";
         if (code === "auth/email-already-exists") throw new ToolError("An account with that email already exists.");
         if (code === "auth/invalid-email") throw new ToolError("That email address is invalid.");
         if (code === "auth/invalid-password") throw new ToolError("That password is too weak.");
-        throw err;
+        throw result.error;
       }
-      const data = newEmployeeDoc(form, ctx.caller, { uid, companyID: ctx.caller.companyID });
-      await ctx.company.collection("Employees").doc(uid).set(data);
-      await ctx.db.collection("userCompanyIndex").doc(uid).set({ companyID: ctx.caller.companyID, updatedAt: Timestamp.now() }, { merge: true });
-      return employeeOut(uid, data);
+      return employeeOut(result.uid, data);
     },
   },
   {

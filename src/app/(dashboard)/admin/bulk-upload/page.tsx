@@ -8,9 +8,12 @@ import { useRouter } from "next/navigation";
 import { db, createEmployeeAuthUser, sendEmployeePasswordReset } from "@/lib/firebase";
 import {
   importedEmployeeDoc,
+  importEmployeeRow,
   planInventoryImport,
   randomPassword,
+  summarizeEmployeeImport,
   validateEmployeeRows,
+  type EmployeeImportResult,
 } from "@/lib/bulk-import";
 import { useAuth } from "@/context/AuthContext";
 import { can } from "@/lib/permissions";
@@ -385,34 +388,37 @@ export default function BulkUploadPage() {
   /**
    * Each employee gets a real Firebase Auth account (random password, then a
    * reset email) and a record at Employees/{uid} with that uid, like Add
-   * Employee. Rows are processed one at a time so a failure only skips that row.
+   * Employee. Rows are processed one at a time so a failure only skips that
+   * row; an account whose records fail to save is deleted again.
    */
   async function uploadEmployees() {
     if (!user?.companyID) return;
     const cid = user.companyID;
     setUploading(true); setError(null);
-    let count = 0;
-    const failed: string[] = [];
+    const results: EmployeeImportResult[] = [];
     for (const row of employeeRows.filter(r => !r.error)) {
       const email = row.email.trim().toLowerCase();
-      try {
-        const uid = await createEmployeeAuthUser(email, randomPassword((n) => crypto.getRandomValues(new Uint8Array(n))));
-        const batch = writeBatch(db);
-        batch.set(doc(db, "companies", cid, "Employees", uid), importedEmployeeDoc(row, user, { uid, companyID: cid }, serverTimestamp()));
-        batch.set(doc(db, "userCompanyIndex", uid), { companyID: cid, updatedAt: Timestamp.now() }, { merge: true });
-        await batch.commit();
-        count++;
-        try { await sendEmployeePasswordReset(email); } catch { /* the employee can use "forgot password" */ }
-      } catch (e) {
-        const code = (e as { code?: string }).code;
-        failed.push(`${email}: ${code === "auth/email-already-in-use" ? "a sign-in account already exists for this email; add them with Add Employee instead" : (e as Error).message}`);
-      }
+      results.push(
+        await importEmployeeRow(email, {
+          createAccount: () => createEmployeeAuthUser(email, randomPassword((n) => crypto.getRandomValues(new Uint8Array(n)))),
+          writeRecords: async (uid) => {
+            const batch = writeBatch(db);
+            batch.set(doc(db, "companies", cid, "Employees", uid), importedEmployeeDoc(row, user, { uid, companyID: cid }, serverTimestamp()));
+            batch.set(doc(db, "userCompanyIndex", uid), { companyID: cid, updatedAt: Timestamp.now() }, { merge: true });
+            await batch.commit();
+          },
+          sendPasswordSetup: sendEmployeePasswordReset,
+        })
+      );
     }
-    if (count > 0) {
-      setResult(`${count} employee${count !== 1 ? "s" : ""} added. A password-setup email was sent to each.`);
+    const added = results.filter((r) => r.added).map((r) => r.email);
+    const summary = summarizeEmployeeImport(results);
+    if (added.length > 0) {
+      setExistingEmails((prev) => [...prev, ...added]);
       setEmployeeRows([]);
     }
-    if (failed.length) setError(`${failed.length} not added — ${failed.join("; ")}`);
+    setResult(summary.result);
+    setError(summary.error);
     setUploading(false); setConfirmed(false);
   }
 

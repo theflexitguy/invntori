@@ -1,13 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { assetTools } from "@/lib/mcp/tools/assets";
 import { inventoryTools } from "@/lib/mcp/tools/inventory";
 import { orderTools } from "@/lib/mcp/tools/orders";
+import { peopleTools } from "@/lib/mcp/tools/people";
 import { ToolError, type McpTool, type ToolContext } from "@/lib/mcp/types";
 import { FakeFirestore } from "@/lib/__tests__/helpers/fake-firestore";
 
 const CO = "companies/co";
 
-function setup(seed: Record<string, Record<string, unknown>>) {
+function setup(seed: Record<string, Record<string, unknown>>, over: { caller?: Partial<ToolContext["caller"]>; auth?: ToolContext["auth"] } = {}) {
   const fake = new FakeFirestore(seed);
   const db = fake.asFirestore();
   const ctx: ToolContext = {
@@ -15,9 +16,10 @@ function setup(seed: Record<string, Record<string, unknown>>) {
     caller: {
       uid: "u1", isAdmin: true, isManager: false, managePermissions: [],
       companyID: "co", employeeDocID: "u1", name: "Ada", email: "a@x.com", idToken: "t",
+      ...over.caller,
     },
     company: db.collection("companies").doc("co"),
-    auth: () => { throw new Error("unused"); },
+    auth: over.auth ?? (() => { throw new Error("unused"); }),
     callFunction: async () => ({}),
   };
   const run = (tools: McpTool[], name: string, args: Record<string, unknown>) => {
@@ -140,5 +142,38 @@ describe("cancel_purchase_order", () => {
     await run(orderTools, "cancel_purchase_order", { purchaseOrderID: "po1", reason: "wrong vendor" });
     expect(fake.read(`${CO}/purchaseOrders/po1`)).toMatchObject({ status: "Cancelled", cancelledReason: "wrong vendor" });
     expect(fake.paths(`${CO}/purchaseOrders/po1/receipts`)).toHaveLength(1);
+  });
+});
+
+describe("create_employee", () => {
+  const fakeAuth = () => {
+    const users = new Set<string>();
+    const api = {
+      createUser: vi.fn(async () => (users.add("new-uid"), { uid: "new-uid" })),
+      deleteUser: vi.fn(async (uid: string) => void users.delete(uid)),
+    };
+    return { users, api, auth: (() => api) as unknown as ToolContext["auth"] };
+  };
+
+  it("deletes the new sign-in account when the employee records fail to save", async () => {
+    const { users, api, auth } = fakeAuth();
+    const { fake, run } = setup({}, { auth });
+    fake.failNextBatch = new Error("permission-denied");
+    await expect(run(peopleTools, "create_employee", { name: "Bo", email: "bo@x.com", password: "secret1" })).rejects.toThrow(
+      /permission-denied.*sign-in account was removed/
+    );
+    expect(api.deleteUser).toHaveBeenCalledWith("new-uid");
+    expect(users.size).toBe(0);
+    expect(fake.paths(`${CO}/Employees`)).toEqual([]);
+    expect(fake.paths("userCompanyIndex")).toEqual([]);
+  });
+
+  it("writes the employee and index together on success", async () => {
+    const { api, auth } = fakeAuth();
+    const { fake, run } = setup({}, { auth });
+    await run(peopleTools, "create_employee", { name: "Bo", email: "bo@x.com", password: "secret1" });
+    expect(api.deleteUser).not.toHaveBeenCalled();
+    expect(fake.read(`${CO}/Employees/new-uid`)).toMatchObject({ uid: "new-uid", companyID: "co", name: "Bo" });
+    expect(fake.read("userCompanyIndex/new-uid")).toMatchObject({ companyID: "co" });
   });
 });

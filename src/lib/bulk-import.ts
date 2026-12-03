@@ -1,6 +1,7 @@
 /** Planning for CSV bulk upload: pure, so the rules can be tested without Firestore or Auth. */
 
 import { newEmployeeDoc, type EmployeeForm } from "@/lib/employee-records";
+import { errorMessage, provisionEmployee, recordsFailureMessage, type ProvisionSteps } from "@/lib/employee-provisioning";
 import type { PermissionSubject } from "@/lib/permissions";
 
 // ── Employees ───────────────────────────────────────────────────────────────
@@ -60,6 +61,67 @@ export function importedEmployeeDoc(
     invitedAt,
     aiConsentAccepted: false,
   };
+}
+
+export type EmployeeImportResult =
+  | { email: string; added: true; passwordEmailSent: boolean }
+  | { email: string; added: false; reason: string };
+
+/**
+ * One CSV row: account, then records (the account is deleted if they fail),
+ * then the password-setup email. The email is only reported as sent if it was.
+ */
+export async function importEmployeeRow(
+  email: string,
+  steps: ProvisionSteps & { sendPasswordSetup(email: string): Promise<void> }
+): Promise<EmployeeImportResult> {
+  const result = await provisionEmployee(steps);
+  if (!result.ok) {
+    if (result.stage === "records") return { email, added: false, reason: recordsFailureMessage(result) };
+    const code = (result.error as { code?: string } | null)?.code;
+    const reason =
+      code === "auth/email-already-in-use"
+        ? "a sign-in account already exists for this email; add them with Add Employee instead"
+        : errorMessage(result.error);
+    return { email, added: false, reason };
+  }
+  try {
+    await steps.sendPasswordSetup(email);
+    return { email, added: true, passwordEmailSent: true };
+  } catch {
+    return { email, added: true, passwordEmailSent: false };
+  }
+}
+
+/** The success and error banners for an employee import. */
+export function summarizeEmployeeImport(results: EmployeeImportResult[]): { result: string | null; error: string | null } {
+  const added = results.filter((r) => r.added);
+  const unsent = added.filter((r) => !r.passwordEmailSent).map((r) => r.email);
+  const failed = results.flatMap((r) => (r.added ? [] : [`${r.email}: ${r.reason}`]));
+  const plural = (n: number, word: string) => `${n} ${word}${n !== 1 ? "s" : ""}`;
+
+  let result: string | null = null;
+  if (added.length > 0) {
+    const sent = added.length - unsent.length;
+    const emails =
+      unsent.length === 0
+        ? added.length === 1
+          ? "A password-setup email was sent."
+          : "A password-setup email was sent to each."
+        : sent === 0
+          ? "No password-setup emails could be sent."
+          : `A password-setup email was sent to ${sent} of them.`;
+    result = `${plural(added.length, "employee")} added. ${emails}`;
+  }
+
+  const errors: string[] = [];
+  if (failed.length > 0) errors.push(`${failed.length} not added — ${failed.join("; ")}.`);
+  if (unsent.length > 0) {
+    errors.push(
+      `Password-setup email could not be sent to ${unsent.join(", ")}. They were added; use Reset Password on their employee page, or have them use Forgot password at sign-in.`
+    );
+  }
+  return { result, error: errors.length > 0 ? errors.join(" ") : null };
 }
 
 /** A password nobody sees: the employee sets their own through the reset email. */
