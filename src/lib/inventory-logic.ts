@@ -19,19 +19,43 @@ export interface InventoryDelta {
   delta: number;
 }
 
+export interface WantedLine {
+  productID: string;
+  productName: string;
+  unit?: string;
+  quantity: number;
+}
+
+/**
+ * Merge repeated products into one line (quantities summed, first name/unit
+ * kept) so stock is checked and deducted once per product.
+ */
+export function aggregateWanted<T extends { productID: string; quantity: number }>(wanted: T[]): T[] {
+  const merged = new Map<string, T>();
+  for (const w of wanted) {
+    const qty = Number.isFinite(w.quantity) ? Math.max(0, Math.floor(w.quantity)) : 0;
+    const existing = merged.get(w.productID);
+    if (existing) existing.quantity += qty;
+    else merged.set(w.productID, { ...w, quantity: qty });
+  }
+  return [...merged.values()];
+}
+
 /**
  * SubmitInventoryRequestView: quantities are clamped to 0…available, empty
  * lines dropped, and stock is deducted at submission (inventoryPreDeducted).
+ * A product listed more than once is merged first, so the cap and the stock
+ * write apply to its combined quantity.
  */
 export function planRequestSubmission(
   warehouseID: string,
-  wanted: { productID: string; productName: string; unit?: string; quantity: number }[],
+  wanted: WantedLine[],
   available: Record<string, number>
 ): { items: RequestLine[]; newQuantities: { productID: string; quantity: number }[] } {
   const items: RequestLine[] = [];
-  for (const w of wanted) {
+  for (const w of aggregateWanted(wanted)) {
     const onHand = Math.max(0, Math.floor(available[w.productID] ?? 0));
-    const qty = Math.min(Math.max(0, Math.floor(w.quantity)), onHand);
+    const qty = Math.min(w.quantity, onHand);
     if (qty <= 0) continue;
     items.push({ productID: w.productID, productName: w.productName, quantity: qty, unit: w.unit ?? "", warehouseID });
   }
@@ -49,25 +73,44 @@ export interface StoredRequest {
 }
 
 /**
- * RequestDetailView "Mark as Completed": each line's return is clamped to
- * 0…requested and added back to stock. Requests the old web form created
- * (inventoryPreDeducted === false) never took stock out, so the full
- * requested quantity comes out here instead.
+ * Only requests that say `inventoryPreDeducted: true` (iOS and the current web
+ * form) took stock out at submission. Anything else — the field missing or
+ * false, as older web requests were written — never removed stock.
+ */
+export function wasPreDeducted(request: Pick<StoredRequest, "inventoryPreDeducted">): boolean {
+  return request.inventoryPreDeducted === true;
+}
+
+/**
+ * RequestDetailView "Mark as Completed": each product's return is clamped to
+ * 0…requested and added back to stock. Requests that were never pre-deducted
+ * take the kept quantity out here instead, and a return only reduces that.
+ * Lines for the same product (possible in older requests) are combined so a
+ * return can't be credited once per line.
  */
 export function planRequestCompletion(request: StoredRequest, returnedByProduct: Record<string, number>) {
   const returnedItems: Record<string, unknown>[] = [];
   const notReturnedItems: Record<string, unknown>[] = [];
   const deltas: InventoryDelta[] = [];
-  const takeOutNow = request.inventoryPreDeducted === false;
+  const takeOutNow = !wasPreDeducted(request);
 
+  const lines = new Map<string, { productID: string; warehouseID: string; productName: string; unit: string; requested: number }>();
   for (const item of request.items ?? []) {
     const productID = item.productID ?? "";
     const warehouseID = item.warehouseID ?? request.warehouseID ?? "";
-    const requested = Math.max(0, Math.floor(item.quantity ?? 0));
     if (!productID || !warehouseID) continue;
+    const key = `${warehouseID}/${productID}`;
+    const requested = Math.max(0, Math.floor(item.quantity ?? 0));
+    const existing = lines.get(key);
+    if (existing) existing.requested += requested;
+    else lines.set(key, { productID, warehouseID, productName: item.productName ?? "", unit: item.unit ?? "", requested });
+  }
+
+  for (const line of lines.values()) {
+    const { productID, warehouseID, requested } = line;
     const returned = Math.min(Math.max(0, Math.floor(returnedByProduct[productID] ?? 0)), requested);
     const kept = requested - returned;
-    const base = { productID, productName: item.productName ?? "", unit: item.unit ?? "", warehouseID };
+    const base = { productID, productName: line.productName, unit: line.unit, warehouseID };
     if (returned > 0) returnedItems.push({ ...base, quantityReturned: returned });
     if (kept > 0) notReturnedItems.push({ ...base, quantityNotReturned: kept });
     const delta = takeOutNow ? -kept : returned;

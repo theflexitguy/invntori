@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   employeeUpdate,
+  LEGACY_PERMISSIONS_FIELD,
   newEmployeeDoc,
   readNotificationPreferences,
   sessionFromEmployee,
   type EmployeeForm,
 } from "@/lib/employee-records";
+import { can, parseManagePermissions } from "@/lib/permissions";
 import { admin, manager } from "./fixtures";
 
 const hrManager = { ...manager, managePermissions: ["manageEmployees"] };
@@ -60,6 +62,27 @@ describe("employeeUpdate", () => {
     const { data, remove } = employeeUpdate(form({ isManager: false }), admin, { isAdmin: false });
     expect(data).not.toHaveProperty("managePermissions");
     expect(remove).toContain("managePermissions");
+  });
+
+  it("demoting a legacy manager clears managerPermissions too, so access is actually revoked", () => {
+    const stored: Record<string, unknown> = { isManager: true, managerPermissions: ["manageEmployees", "bulkEditInventory"] };
+    expect(parseManagePermissions(stored)).toContain("manageEmployees");
+
+    const { data, remove } = employeeUpdate(form({ isManager: false }), admin, { isAdmin: false });
+    expect(remove).toEqual(expect.arrayContaining(["managePermissions", LEGACY_PERMISSIONS_FIELD]));
+
+    const after: Record<string, unknown> = { ...stored, ...data };
+    for (const field of remove) delete after[field];
+    expect(parseManagePermissions(after)).toEqual([]);
+    const subject = { ...manager, isManager: after.isManager === true, managePermissions: parseManagePermissions(after) };
+    expect(can(subject, "employees.manage")).toBe(false);
+    expect(can(subject, "inventory.bulkEdit")).toBe(false);
+    expect(can(subject, "tab.manage")).toBe(false);
+  });
+
+  it("does not delete the legacy field while the employee stays a manager", () => {
+    const { remove } = employeeUpdate(form({ isManager: true, managePermissions: ["manageEmployees"] }), admin, { isAdmin: false });
+    expect(remove).not.toContain(LEGACY_PERMISSIONS_FIELD);
   });
 
   it("keeps the current admin flag when a manager edits", () => {

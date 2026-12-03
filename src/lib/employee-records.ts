@@ -62,6 +62,9 @@ export function readNotificationPreferences(raw: unknown): NotificationPreferenc
   return prefs;
 }
 
+/** Field older clients wrote; parseManagePermissions still falls back to it. */
+export const LEGACY_PERMISSIONS_FIELD = "managerPermissions";
+
 /** Admin and Manager are exclusive on the form; a non-admin editor can never grant admin. */
 function resolveRole(form: EmployeeForm, editor: PermissionSubject, currentIsAdmin: boolean) {
   const isAdmin = can(editor, "employees.grantAdmin") ? form.isAdmin : currentIsAdmin;
@@ -126,7 +129,7 @@ export function employeeUpdate(
   };
   const remove: string[] = [];
   if (isManager) data.managePermissions = [...new Set(form.managePermissions)];
-  else remove.push("managePermissions");
+  else remove.push("managePermissions", LEGACY_PERMISSIONS_FIELD);
   if (can(editor, "employees.linkFieldRoutes")) {
     if (form.fieldroutesEmployeeID != null) data.fieldroutesEmployeeID = form.fieldroutesEmployeeID;
     else remove.push("fieldroutesEmployeeID");

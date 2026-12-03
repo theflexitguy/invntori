@@ -4,6 +4,7 @@ import {
   normalizePOStatus,
   PO_STATUSES,
   planReceipt,
+  aggregateWanted,
   planRequestCompletion,
   planRequestSubmission,
   receiveAllQuantities,
@@ -301,10 +302,12 @@ export const orderTools: McpTool[] = [
       const wh = await requireWarehouse(ctx, reqString(args, "warehouseID"));
       const raw = optArray(args, "items") ?? [];
       if (raw.length === 0 || raw.length > MAX_LINES) throw new ToolError(`Give between 1 and ${MAX_LINES} items.`);
-      const wanted = raw.map((r) => {
-        const item = (r ?? {}) as Record<string, unknown>;
-        return { productID: reqString(item, "productID"), quantity: Math.trunc(optNumber(item, "quantity") ?? 0) };
-      });
+      const wanted = aggregateWanted(
+        raw.map((r) => {
+          const item = (r ?? {}) as Record<string, unknown>;
+          return { productID: reqString(item, "productID"), quantity: Math.trunc(optNumber(item, "quantity") ?? 0) };
+        })
+      );
       const retired = new Set(
         (await ctx.company.collection("products").where("isRetired", "==", true).get()).docs.map((d) => d.id)
       );

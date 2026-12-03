@@ -10,6 +10,7 @@ import {
   planRequestCompletion,
   planRequestSubmission,
   receiveAllQuantities,
+  wasPreDeducted,
   type POLine,
 } from "@/lib/inventory-logic";
 import { linkedFieldRoutesIDs, runFieldRoutesAudit } from "@/lib/fieldroutes-audit";
@@ -34,6 +35,43 @@ describe("planRequestSubmission", () => {
       { productID: "b", quantity: 0 },
     ]);
   });
+
+  it("merges a product listed twice: two lines of 8 with 10 on hand request 8 and leave 2", () => {
+    const plan = planRequestSubmission(
+      "wh1",
+      [
+        { productID: "a", productName: "A", quantity: 8 },
+        { productID: "a", productName: "A", quantity: 8 },
+      ],
+      { a: 10 }
+    );
+    expect(plan.items).toEqual([{ productID: "a", productName: "A", quantity: 10, unit: "", warehouseID: "wh1" }]);
+    expect(plan.newQuantities).toEqual([{ productID: "a", quantity: 0 }]);
+  });
+
+  it("merges duplicates when stock covers the total", () => {
+    const plan = planRequestSubmission(
+      "wh1",
+      [
+        { productID: "a", productName: "A", quantity: 3 },
+        { productID: "b", productName: "B", quantity: 1 },
+        { productID: "a", productName: "A", quantity: 4 },
+      ],
+      { a: 10, b: 5 }
+    );
+    expect(plan.items.map((i) => [i.productID, i.quantity])).toEqual([["a", 7], ["b", 1]]);
+    expect(plan.newQuantities).toEqual([{ productID: "a", quantity: 3 }, { productID: "b", quantity: 4 }]);
+  });
+
+  it("recorded quantity always equals the stock removed", () => {
+    const plan = planRequestSubmission(
+      "wh1",
+      [{ productID: "a", productName: "A", quantity: 8 }, { productID: "a", productName: "A", quantity: 8 }],
+      { a: 10 }
+    );
+    const requested = plan.items.reduce((n, i) => n + i.quantity, 0);
+    expect(10 - plan.newQuantities[0].quantity).toBe(requested);
+  });
 });
 
 describe("planRequestCompletion", () => {
@@ -46,7 +84,7 @@ describe("planRequestCompletion", () => {
   };
 
   it("adds returns back for iOS-style pre-deducted requests", () => {
-    const plan = planRequestCompletion(request, { a: 2, b: 9 });
+    const plan = planRequestCompletion({ ...request, inventoryPreDeducted: true }, { a: 2, b: 9 });
     expect(plan.returnedItems).toEqual([
       { productID: "a", productName: "A", unit: "oz", warehouseID: "wh1", quantityReturned: 2 },
       { productID: "b", productName: "B", unit: "gal", warehouseID: "wh2", quantityReturned: 2 },
@@ -58,6 +96,33 @@ describe("planRequestCompletion", () => {
       { warehouseID: "wh1", productID: "a", delta: 2 },
       { warehouseID: "wh2", productID: "b", delta: 2 },
     ]);
+  });
+
+  it("treats a missing inventoryPreDeducted field (older web requests) as never deducted", () => {
+    const none = planRequestCompletion(request, {});
+    expect(none.deltas).toEqual([
+      { warehouseID: "wh1", productID: "a", delta: -5 },
+      { warehouseID: "wh2", productID: "b", delta: -2 },
+    ]);
+    const withReturn = planRequestCompletion(request, { a: 5, b: 2 });
+    expect(withReturn.deltas).toEqual([]);
+    expect(wasPreDeducted(request)).toBe(false);
+    expect(wasPreDeducted({ inventoryPreDeducted: true })).toBe(true);
+  });
+
+  it("credits a return once when an older request lists a product twice", () => {
+    const dup = {
+      warehouseID: "wh1",
+      inventoryPreDeducted: true,
+      items: [
+        { productID: "a", productName: "A", quantity: 8 },
+        { productID: "a", productName: "A", quantity: 8 },
+      ],
+    };
+    const plan = planRequestCompletion(dup, { a: 16 });
+    expect(plan.deltas).toEqual([{ warehouseID: "wh1", productID: "a", delta: 16 }]);
+    expect(plan.returnedItems).toHaveLength(1);
+    expect(planRequestCompletion(dup, { a: 100 }).deltas).toEqual([{ warehouseID: "wh1", productID: "a", delta: 16 }]);
   });
 
   it("takes out only what was kept for legacy web requests that never deducted", () => {
