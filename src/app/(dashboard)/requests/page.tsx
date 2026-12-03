@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useMemo } from "react";
 import { collection, getDocs, orderBy, query, where, doc, runTransaction, serverTimestamp } from "firebase/firestore";
+import Link from "next/link";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { canSeeWarehouse } from "@/lib/permissions";
@@ -150,6 +151,12 @@ export default function RequestsPage() {
         </NavCircleButton>
       </NavBarLeft>
       <NavBarRight>
+        <Link
+          href="/settings/notifications"
+          className="bg-[#1C1C1E] rounded-full px-4 py-2 text-[15px] font-medium text-[#0A84FF] active:bg-[#2C2C2E] transition-colors mr-2"
+        >
+          Notification Settings
+        </Link>
         <button
           onClick={signOut}
           className="bg-[#1C1C1E] rounded-full px-4 py-2 text-[15px] font-medium text-[#0A84FF] active:bg-[#2C2C2E] transition-colors"

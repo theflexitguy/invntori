@@ -3,7 +3,7 @@
 import { useAuth } from "@/context/AuthContext";
 import { AccountBar } from "@/components/layout/AccountBar";
 import { Group, GroupRow, SectionHeader, LargeTitle } from "@/components/ui/ios";
-import { BoxIcon, RequestsIcon, ToolsIcon, SparklesIcon } from "@/components/layout/nav";
+import { BoxIcon, RequestsIcon, ToolsIcon, SparklesIcon, GearIcon } from "@/components/layout/nav";
 
 /** Account screen for non-admins — the tab bar's fifth slot. */
 export default function AccountPage() {
@@ -40,6 +40,13 @@ export default function AccountPage() {
             <GroupRow href="/equipment" Icon={ToolsIcon} label="Equipment" />
             <GroupRow href="/requests" Icon={RequestsIcon} label="My Requests" />
             <GroupRow href="/chat" Icon={SparklesIcon} label="Ask invntori" last />
+          </Group>
+        </section>
+
+        <section>
+          <SectionHeader>Settings</SectionHeader>
+          <Group>
+            <GroupRow href="/settings/notifications" Icon={GearIcon} label="Notification Settings" last />
           </Group>
         </section>
       </div>
