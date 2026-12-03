@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, useMemo } from "react";
-import { collection, getDocs, orderBy, query, doc, updateDoc, addDoc, serverTimestamp } from "firebase/firestore";
+import { collection, getDocs, orderBy, query, doc, updateDoc, addDoc, serverTimestamp, writeBatch, increment } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Spinner } from "@/components/ui/Spinner";
@@ -56,17 +56,35 @@ export default function RequestsPage() {
     setLoading(false);
   }
 
-  async function markComplete(id: string) {
-    if (!user?.companyID) return;
-    setUpdating(id);
+  async function markComplete(request: InventoryRequest) {
+    if (!user?.companyID || !request.id) return;
+    const cid = user.companyID;
+    setUpdating(request.id);
     try {
-      await updateDoc(doc(db, "companies", user.companyID, "inventoryRequests", id), {
+      const batch = writeBatch(db);
+
+      batch.update(doc(db, "companies", cid, "inventoryRequests", request.id), {
         status: "Completed",
         completedAt: serverTimestamp(),
         completedBy: user.uid,
         completedByName: user.displayName ?? user.email ?? "",
       });
-      setRequests((prev) => prev.map((r) => r.id === id ? { ...r, status: "Completed" as const } : r));
+
+      // Only deduct if inventory was not already deducted at submission time (iOS pre-deducts)
+      if (request.inventoryPreDeducted === false) {
+        for (const item of request.items ?? []) {
+          const whID = item.warehouseID ?? request.warehouseID;
+          const prodID = item.productID;
+          if (!whID || !prodID || !item.quantity) continue;
+          batch.update(
+            doc(db, "companies", cid, "warehouses", whID, "inventory", prodID),
+            { quantity: increment(-item.quantity) }
+          );
+        }
+      }
+
+      await batch.commit();
+      setRequests((prev) => prev.map((r) => r.id === request.id ? { ...r, status: "Completed" as const } : r));
     } finally {
       setUpdating(null);
     }
@@ -83,6 +101,7 @@ export default function RequestsPage() {
       warehouseID,
       companyID: cid,
       items: items.map((i) => ({ productID: i.productID, productName: i.productName, quantity: i.quantity, unit: i.unit, warehouseID })),
+      inventoryPreDeducted: false,
       ...(notes.trim() ? { notes: notes.trim() } : {}),
     });
     const newReq: InventoryRequest = {
@@ -92,6 +111,7 @@ export default function RequestsPage() {
       status: "Pending",
       warehouseID,
       items: items.map((i) => ({ productID: i.productID, productName: i.productName, quantity: i.quantity, unit: i.unit, warehouseID })),
+      inventoryPreDeducted: false,
     };
     setRequests((prev) => [newReq, ...prev]);
     setShowSubmit(false);
@@ -284,7 +304,7 @@ export default function RequestsPage() {
                     )}
                     {user?.isAdmin && r.status === "Pending" && (
                       <button
-                        onClick={() => markComplete(r.id!)}
+                        onClick={() => markComplete(r)}
                         disabled={updating === r.id}
                         className="w-full sm:w-auto px-4 py-3 sm:py-2 rounded-xl sm:rounded-lg text-sm font-medium bg-green-500/15 text-green-400 border border-green-500/20 hover:bg-green-500/25 transition-colors disabled:opacity-50"
                       >

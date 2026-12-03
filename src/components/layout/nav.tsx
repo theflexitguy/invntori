@@ -380,6 +380,15 @@ export function UpDownChevronIcon({ className = "w-4 h-4" }: IconProps) {
   );
 }
 
+/** square.and.arrow.up */
+export function UploadIcon({ className = "w-5 h-5" }: IconProps) {
+  return (
+    <svg className={className} {...stroke}>
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.75} d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
+    </svg>
+  );
+}
+
 /** person.crop.circle.badge.plus */
 export function PersonBadgePlusIcon({ className = "w-5 h-5" }: IconProps) {
   return (
@@ -526,6 +535,7 @@ export const adminSections: { label: string; items: AdminItem[] }[] = [
   {
     label: "Inventory Actions",
     items: [
+      { href: "/admin/bulk-upload", label: "Bulk Upload", Icon: UploadIcon },
       { href: "/admin/bulk-edit", label: "Manual Inventory Adjustment", Icon: PencilIcon },
       { href: "/admin/requests", label: "View Pending Requests", Icon: InboxIcon },
     ],
@@ -576,6 +586,7 @@ const TITLES: [string, string][] = [
   ["/admin/products", "Products"],
   ["/admin/detail-fields", "Detail Fields"],
   ["/admin/requests", "Pending Requests"],
+  ["/admin/bulk-upload", "Bulk Upload"],
   ["/admin/bulk-edit", "Bulk Inventory Edit"],
   ["/admin/equipment-repairs", "Equipment Repairs"],
   ["/admin/valuation", "Inventory Valuation"],

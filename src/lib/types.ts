@@ -241,6 +241,7 @@ export interface InventoryRequest {
   completedBy?: string;
   completedByName?: string;
   notes?: string;
+  inventoryPreDeducted?: boolean;
 }
 
 // ── Auth context ───────────────────────────────────────────────────────────
