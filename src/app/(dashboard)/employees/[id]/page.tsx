@@ -13,7 +13,7 @@ import {
 } from "@/components/layout/nav";
 import { EditEmployeeSheet } from "./EditEmployeeSheet";
 import { MANAGE_PERMISSIONS, can, canModifyEmployee, parseManagePermissions } from "@/lib/permissions";
-import { employeeUpdate, type EmployeeForm } from "@/lib/employee-records";
+import { employeeUpdate, isOwnRecord, selfEditViolation, type EmployeeForm } from "@/lib/employee-records";
 import type { Employee, Office } from "@/lib/types";
 
 
@@ -66,7 +66,10 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
 
   async function saveEdit(form: EmployeeForm) {
     if (!user?.companyID || !employee?.id) return;
-    const { data, remove } = employeeUpdate(form, user, employee);
+    const ownRecord = isOwnRecord(user, employee.id, employee);
+    const violation = selfEditViolation(user, employee, form, ownRecord);
+    if (violation) throw new Error(violation);
+    const { data, remove } = employeeUpdate(form, user, employee, { ownRecord });
     const payload: Record<string, unknown> = { ...data };
     for (const field of remove) payload[field] = deleteField();
     await updateDoc(doc(db, "companies", user.companyID, "Employees", employee.id), payload);
@@ -103,7 +106,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   const grantedPermissions = MANAGE_PERMISSIONS.filter((p) => granted.has(p.key));
   const customFields = Object.entries(employee.customFields ?? {});
   const canModify = !!user && canModifyEmployee(user, employee);
-  const isSelf = employee.id === user?.employeeDocID;
+  const isSelf = !!user && isOwnRecord(user, employee.id!, employee);
 
   return (
     <div className="px-4 sm:px-6 xl:px-8 pt-1 pb-6 w-full">
@@ -257,6 +260,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
           employee={employee}
           offices={offices}
           editor={user!}
+          lockOwnRole={isSelf && !user?.isAdmin}
           onSave={saveEdit}
           onClose={() => setShowEdit(false)}
         />

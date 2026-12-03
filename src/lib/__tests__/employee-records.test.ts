@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   employeeUpdate,
+  isOwnRecord,
   LEGACY_PERMISSIONS_FIELD,
   newEmployeeDoc,
   readNotificationPreferences,
+  selfEditViolation,
   sessionFromEmployee,
   type EmployeeForm,
 } from "@/lib/employee-records";
@@ -101,6 +103,53 @@ describe("employeeUpdate", () => {
     const byManager = employeeUpdate(form({ fieldroutesEmployeeID: null }), hrManager, {});
     expect(byManager.remove).not.toContain("fieldroutesEmployeeID");
     expect(byManager.data).not.toHaveProperty("fieldroutesEmployeeID");
+  });
+});
+
+describe("self-edit by non-admins", () => {
+  const stored = { isManager: true, managePermissions: ["manageEmployees"] };
+  const self = { ...hrManager, uid: "m1" };
+
+  it("recognises the editor's own record by doc ID, uid field or session doc ID", () => {
+    expect(isOwnRecord(self, "m1", {})).toBe(true);
+    expect(isOwnRecord(self, "legacy-doc", { uid: "m1" })).toBe(true);
+    expect(isOwnRecord({ uid: "m1", employeeDocID: "legacy-doc" }, "legacy-doc", {})).toBe(true);
+    expect(isOwnRecord(self, "other", { uid: "other" })).toBe(false);
+  });
+
+  it("refuses a manager granting themselves a permission", () => {
+    const grant = form({ isManager: true, managePermissions: ["manageEmployees", "deleteEmployees"] });
+    expect(selfEditViolation(self, stored, grant, true)).toMatch(/your own permissions/);
+  });
+
+  it("refuses a manager dropping or swapping their own permissions or role", () => {
+    expect(selfEditViolation(self, stored, form({ isManager: true, managePermissions: [] }), true)).toMatch(/permissions/);
+    expect(selfEditViolation(self, stored, form({ isManager: false, managePermissions: [] }), true)).toMatch(/Manager role/);
+  });
+
+  it("reads legacy managerPermissions when comparing", () => {
+    const legacy = { isManager: true, managerPermissions: ["manageEmployees"] };
+    expect(selfEditViolation(self, legacy, form({ isManager: true, managePermissions: ["manageEmployees"] }), true)).toBeNull();
+  });
+
+  it("allows an unchanged role, an edit of someone else, and any admin edit", () => {
+    const same = form({ isManager: true, managePermissions: ["manageEmployees"] });
+    expect(selfEditViolation(self, stored, same, true)).toBeNull();
+    expect(selfEditViolation(self, stored, form({ isManager: true, managePermissions: ["manageFleet"] }), false)).toBeNull();
+    expect(selfEditViolation(admin, { isAdmin: true }, form({ isAdmin: true }), true)).toBeNull();
+  });
+
+  it("leaves role and permission fields untouched when a non-admin saves their own record", () => {
+    const { data, remove } = employeeUpdate(form({ name: "New Name", isManager: false }), self, { isAdmin: false }, { ownRecord: true });
+    expect(data.name).toBe("New Name");
+    for (const field of ["isAdmin", "isManager", "role", "managePermissions"]) expect(data).not.toHaveProperty(field);
+    expect(remove).not.toContain("managePermissions");
+    expect(remove).not.toContain(LEGACY_PERMISSIONS_FIELD);
+  });
+
+  it("still lets an admin edit their own role fields", () => {
+    const { data } = employeeUpdate(form({ isAdmin: true }), admin, { isAdmin: true }, { ownRecord: true });
+    expect(data).toMatchObject({ isAdmin: true, role: "admin" });
   });
 });
 
