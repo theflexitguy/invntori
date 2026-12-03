@@ -7,6 +7,7 @@ import {
 import { useRouter } from "next/navigation";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { LargeTitle, CaptionHeader, Group, PickerRow, SegmentedControl } from "@/components/ui/ios";
 import { CheckCircleIcon, XCircleIcon } from "@/components/layout/nav";
@@ -340,7 +341,7 @@ export default function BulkUploadPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (user && !user.isAdmin) router.replace("/admin");
+    if (user && !can(user, "company.bulkUpload")) router.replace("/admin");
   }, [user, router]);
 
   useEffect(() => {
@@ -359,8 +360,13 @@ export default function BulkUploadPage() {
 
   function handleFile(content: string) {
     reset();
-    if (mode === "Employees") setEmployeeRows(parseEmployees(content));
-    else if (mode === "Inventory") setInventoryRows(parseInventory(content, warehouseID));
+    if (mode === "Employees") {
+      setEmployeeRows(
+        parseEmployees(content).map((r) =>
+          !r.error && r.role === "admin" && !user?.isAdmin ? { ...r, error: "Only admins can add admins" } : r
+        )
+      );
+    } else if (mode === "Inventory") setInventoryRows(parseInventory(content, warehouseID));
     else setVehicleRows(parseFleet(content));
   }
 
@@ -462,7 +468,7 @@ export default function BulkUploadPage() {
   const hasRows = activeRows.length > 0;
   const canUpload = confirmed && validCount > 0 && !uploading && (mode !== "Inventory" || !!warehouseID);
 
-  if (!user?.isAdmin) return null;
+  if (!can(user, "company.bulkUpload")) return null;
 
   return (
     <div className="px-4 sm:px-6 xl:px-8 pt-1 pb-10 w-full">

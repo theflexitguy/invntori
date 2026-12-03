@@ -4,6 +4,7 @@ import { useEffect, useState, useMemo } from "react";
 import { collection, getDocs, addDoc, Timestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can, canSeeEquipment } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { Sheet, SheetActions, PrimaryButton } from "@/components/ui/Sheet";
 import { PlusIcon } from "@/components/ui/PageHeader";
@@ -56,10 +57,7 @@ export default function EquipmentPage() {
     const snap = await getDocs(collection(db, "companies", user.companyID, "equipment"));
     let items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Equipment, "id">) }));
 
-    // Non-admins only see their own checked-out equipment
-    if (!user.isAdmin) {
-      items = items.filter((e) => e.currentHolderUID === user.uid);
-    }
+    items = items.filter((e) => canSeeEquipment(user, e));
 
     setEquipment(items.sort((a, b) => a.name.localeCompare(b.name)));
     setLoading(false);
@@ -110,7 +108,7 @@ export default function EquipmentPage() {
           <FilterCircleIcon className="w-[22px] h-[22px]" />
         </NavCircleButton>
       </NavBarLeft>
-      {user?.isAdmin && (
+      {can(user, "equipment.manage") && (
         <NavBarRight>
           <NavCircleButton label="Add equipment" onClick={() => setShowAdd(true)}>
             <PlusIcon className="w-[17px] h-[17px]" />

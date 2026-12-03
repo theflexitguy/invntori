@@ -132,7 +132,7 @@ export default function LogPurchaseOrderPage() {
   }
 
   const validItems = useMemo(
-    () => items.filter((i) => i.productID && i.productName.trim() && parseFloat(i.quantity) > 0),
+    () => items.filter((i) => i.productID && i.productName.trim() && parseFloat(i.quantity) >= 1),
     [items]
   );
 

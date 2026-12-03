@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useMemo } from "react";
 import { collection, getDocs, updateDoc, doc, writeBatch, Timestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { useRouter } from "next/navigation";
 import { NavBarRight } from "@/components/layout/NavBarSlot";
@@ -208,7 +209,7 @@ export default function EquipmentRepairsPage() {
   const [reviewTarget, setReviewTarget] = useState<EquipmentRepair | null>(null);
 
   useEffect(() => {
-    if (user && !user.isAdmin) router.replace("/dashboard");
+    if (user && !can(user, "equipmentRepairs.manage")) router.replace("/inventory");
   }, [user, router]);
 
   const load = useCallback(async () => {
@@ -275,7 +276,7 @@ export default function EquipmentRepairsPage() {
     if (!user?.companyID || !repair.id) return;
     const cid = user.companyID;
     const now = Timestamp.now();
-    const reviewedByName = user.displayName ?? user.email ?? "Admin";
+    const reviewedByName = user.name || user.displayName || user.email || "Admin";
     const { approve, note, replacement } = decision;
     const status = approve ? "approved" : "rejected";
 
@@ -286,6 +287,7 @@ export default function EquipmentRepairsPage() {
       reviewedAt: now,
       reviewedByName,
       ...(note ? { responseNote: note } : {}),
+      ...(approve ? {} : { resolvedAt: now }),
       ...(replacement
         ? { replacementEquipmentID: replacement.id, replacementEquipmentName: replacement.name }
         : {}),
@@ -362,6 +364,7 @@ export default function EquipmentRepairsPage() {
               reviewedAt: now,
               reviewedByName,
               ...(note ? { responseNote: note } : {}),
+              ...(approve ? {} : { resolvedAt: now }),
             }
           : r
       )
@@ -396,7 +399,7 @@ export default function EquipmentRepairsPage() {
     );
   }
 
-  if (!user?.isAdmin) return null;
+  if (!can(user, "equipmentRepairs.manage")) return null;
 
   if (loading) {
     return (

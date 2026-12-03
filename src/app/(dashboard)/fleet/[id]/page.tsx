@@ -3,10 +3,12 @@
 import { useEffect, useState, use, useCallback } from "react";
 import {
   doc, getDoc, collection, getDocs, query, where, orderBy,
-  writeBatch, updateDoc, addDoc, Timestamp, deleteField,
+  writeBatch, updateDoc, addDoc, Timestamp, deleteField, deleteDoc,
 } from "firebase/firestore";
+import { useRouter } from "next/navigation";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { Sheet } from "@/components/ui/Sheet";
 import { FormSheet } from "@/components/ui/FormSheet";
@@ -57,6 +59,8 @@ export default function VehicleDetailPage({ params }: { params: Promise<{ id: st
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
   const [acting, setActing] = useState(false);
+  const router = useRouter();
+  const canManage = can(user, "fleet.manage");
   const [error, setError] = useState<string | null>(null);
   const [showAssign, setShowAssign] = useState(false);
   const [showMaintenance, setShowMaintenance] = useState(false);
@@ -81,7 +85,7 @@ export default function VehicleDetailPage({ params }: { params: Promise<{ id: st
   useEffect(() => {
     if (!user?.companyID) return;
     load();
-    if (user.isAdmin) {
+    if (can(user, "fleet.manage")) {
       getDocs(collection(db, "companies", user.companyID, "Employees")).then((snap) => {
         setEmployees(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Employee, "id">) }))
@@ -154,6 +158,20 @@ export default function VehicleDetailPage({ params }: { params: Promise<{ id: st
     finally { setActing(false); }
   }
 
+  async function deleteVehicle() {
+    if (!user?.companyID || !vehicle?.id) return;
+    if (!window.confirm(`Delete ${vehicle.name}? This cannot be undone.`)) return;
+    setActing(true);
+    setError(null);
+    try {
+      await deleteDoc(doc(db, "companies", user.companyID, "vehicles", vehicle.id));
+      router.replace("/fleet");
+    } catch {
+      setError("Failed to delete vehicle.");
+      setActing(false);
+    }
+  }
+
   async function retireVehicle() {
     if (!user?.companyID || !vehicle?.id) return;
     setActing(true); setError(null);
@@ -204,7 +222,7 @@ export default function VehicleDetailPage({ params }: { params: Promise<{ id: st
       <NavBarTitle fade>
         <span className="text-[17px] font-semibold text-white truncate">{vehicle.name}</span>
       </NavBarTitle>
-      {user?.isAdmin && (
+      {canManage && (
         <NavBarRight>
           <NavCircleButton label="Edit vehicle" onClick={() => setShowEdit(true)}>
             <PencilIcon className="w-[19px] h-[19px]" />
@@ -250,27 +268,27 @@ export default function VehicleDetailPage({ params }: { params: Promise<{ id: st
       <SectionHeader tone="secondary">Custom Fields</SectionHeader>
       <Group className="mb-6">
         {customFields.length === 0 ? (
-          <p className={`px-4 py-3.5 text-[17px] text-[rgba(235,235,245,0.6)] ${user?.isAdmin ? "border-b border-[#38383A]/70" : ""}`}>
+          <p className={`px-4 py-3.5 text-[17px] text-[rgba(235,235,245,0.6)] ${canManage ? "border-b border-[#38383A]/70" : ""}`}>
             No custom fields.
           </p>
         ) : (
           customFields.map(([key, value], i) => (
-            <DetailRow key={key} label={key} value={value} last={!user?.isAdmin && i === customFields.length - 1} />
+            <DetailRow key={key} label={key} value={value} last={!canManage && i === customFields.length - 1} />
           ))
         )}
-        {user?.isAdmin && (
+        {canManage && (
           <ActionRow Icon={SlidersIcon} label="Edit Custom Fields" onClick={() => setShowCustomFields(true)} last />
         )}
       </Group>
 
       {error && <p className="text-[15px] text-[#FF453A] mb-4 px-1">{error}</p>}
 
-      {user?.isAdmin && (
+      {canManage && (
         <>
           <SectionHeader tone="secondary">Actions</SectionHeader>
           <Group className="mb-6">
             {vehicle.isRetired ? (
-              <ActionRow Icon={CheckCircleIcon} iconTint="green" labelTint="green" label="Reactivate Vehicle" onClick={unretireVehicle} disabled={acting} last />
+              <ActionRow Icon={CheckCircleIcon} iconTint="green" labelTint="green" label="Reactivate Vehicle" onClick={unretireVehicle} disabled={acting} last={!can(user, "fleet.delete")} />
             ) : (
               <>
                 <ActionRow
@@ -283,8 +301,11 @@ export default function VehicleDetailPage({ params }: { params: Promise<{ id: st
                   <ActionRow Icon={PersonBadgeMinusIcon} iconTint="orange" labelTint="orange" label="Unassign Driver" onClick={() => assignDriver(null, "")} disabled={acting} />
                 )}
                 <ActionRow Icon={ToolsIcon} label="Log Maintenance" onClick={() => setShowMaintenance(true)} disabled={acting} />
-                <ActionRow Icon={ArchiveBoxIcon} labelTint="red" label="Retire Vehicle" onClick={() => setShowRetire(true)} disabled={acting} last />
+                <ActionRow Icon={ArchiveBoxIcon} labelTint="red" label="Retire Vehicle" onClick={() => setShowRetire(true)} disabled={acting} last={!can(user, "fleet.delete")} />
               </>
+            )}
+            {can(user, "fleet.delete") && (
+              <ActionRow Icon={TrashIcon} iconTint="red" labelTint="red" label="Delete Vehicle" onClick={deleteVehicle} disabled={acting} last />
             )}
           </Group>
         </>

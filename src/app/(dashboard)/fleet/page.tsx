@@ -4,6 +4,7 @@ import { useEffect, useState, useMemo } from "react";
 import { collection, getDocs, addDoc, Timestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { Badge } from "@/components/ui/Badge";
 import { Sheet, SheetActions, PrimaryButton } from "@/components/ui/Sheet";
@@ -72,7 +73,7 @@ export default function FleetPage() {
         title="Fleet"
         subtitle={`${filtered.length} vehicles`}
         actions={
-          user?.isAdmin ? (
+          can(user, "fleet.manage") ? (
             <HeaderButton onClick={() => setShowAdd(true)}>
               <PlusIcon />
               Add Vehicle

@@ -3,10 +3,12 @@
 import { useEffect, useState, use, useCallback } from "react";
 import {
   doc, getDoc, collection, getDocs, query, where,
-  writeBatch, updateDoc, addDoc, Timestamp, deleteField,
+  writeBatch, updateDoc, addDoc, Timestamp, deleteField, deleteDoc,
 } from "firebase/firestore";
+import { useRouter } from "next/navigation";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can, canSeeEquipment } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { Badge } from "@/components/ui/Badge";
 import { Sheet, SheetActions, PrimaryButton } from "@/components/ui/Sheet";
@@ -29,6 +31,8 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
   const [acting, setActing] = useState(false);
+  const router = useRouter();
+  const canManage = can(user, "equipment.manage");
   const [error, setError] = useState<string | null>(null);
   const [showAssign, setShowAssign] = useState(false);
   const [showReport, setShowReport] = useState(false);
@@ -47,7 +51,11 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
         getDocs(query(collection(db, "companies", cid, "equipmentCheckouts"), where("equipmentID", "==", id))),
         getDocs(query(collection(db, "companies", cid, "equipmentRepairs"), where("equipmentID", "==", id))),
       ]);
-      if (eqDoc.exists()) setEquipment({ id: eqDoc.id, ...(eqDoc.data() as Omit<Equipment, "id">) });
+      if (!eqDoc.exists() || !canSeeEquipment(user, eqDoc.data() as Equipment)) {
+        router.replace("/equipment");
+        return;
+      }
+      setEquipment({ id: eqDoc.id, ...(eqDoc.data() as Omit<Equipment, "id">) });
       setCheckouts(
         checkSnap.docs
           .map((d) => ({ id: d.id, ...(d.data() as Omit<EquipmentCheckout, "id">) }))
@@ -68,7 +76,7 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
   useEffect(() => {
     if (!user?.companyID) return;
     load();
-    if (user.isAdmin) {
+    if (can(user, "equipment.manage")) {
       getDocs(collection(db, "companies", user.companyID, "Employees")).then((snap) => {
         setEmployees(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Employee, "id">) }))
@@ -81,7 +89,7 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
 
   const activeCheckout = checkouts.find((c) => !c.returnedAt);
   const openRepair = repairs.find((r) => r.status !== "completed" && r.status !== "rejected");
-  const canReturn = equipment?.status === "checkedOut" && (equipment?.currentHolderUID === user?.uid || user?.isAdmin);
+  const canReturn = equipment?.status === "checkedOut" && (equipment?.currentHolderUID === user?.uid || canManage);
 
   async function assignToEmployee(emp: Employee, notes: string) {
     if (!user?.companyID || !equipment?.id) return;
@@ -169,6 +177,19 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
     finally { setActing(false); }
   }
 
+  async function deleteEquipment() {
+    if (!user?.companyID || !equipment?.id) return;
+    if (!window.confirm(`Delete ${equipment.name}? This cannot be undone.`)) return;
+    setActing(true); setError(null);
+    try {
+      await deleteDoc(doc(db, "companies", user.companyID, "equipment", equipment.id));
+      router.replace("/equipment");
+    } catch {
+      setError("Failed to delete equipment.");
+      setActing(false);
+    }
+  }
+
   async function unretireEquipment() {
     if (!user?.companyID || !equipment?.id) return;
     setActing(true); setError(null);
@@ -227,7 +248,7 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
           </div>
           {equipment.category && <p className="text-[rgba(235,235,245,0.6)] mt-1 text-[15px]">{equipment.category}</p>}
         </div>
-        {user?.isAdmin && (
+        {canManage && (
           <button onClick={() => setShowEdit(true)} className="shrink-0 px-4 py-2 rounded-lg text-xs font-medium border border-[#2C2C2E] text-gray-400 hover:text-white hover:border-[#0A84FF]/40 active:bg-white/5 transition-colors">
             Edit
           </button>
@@ -245,11 +266,11 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
       </div>
 
       {/* Custom Fields */}
-      {(Object.keys(equipment.customFields ?? {}).length > 0 || user?.isAdmin) && (
+      {(Object.keys(equipment.customFields ?? {}).length > 0 || canManage) && (
         <div className="bg-[#1C1C1E] rounded-[14px] p-4 sm:p-6 mb-4">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-semibold text-white">Custom Fields</h3>
-            {user?.isAdmin && (
+            {canManage && (
               <button onClick={() => setShowCustomFields(true)} className="shrink-0 px-3 py-1.5 -mr-1 rounded-lg text-xs font-medium text-[#0A84FF] active:bg-[#0A84FF]/10 transition-colors">Edit Fields</button>
             )}
           </div>
@@ -270,7 +291,7 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
       <div className="bg-[#1C1C1E] rounded-[14px] p-4 mb-4">
         <h3 className="text-sm font-semibold text-white mb-3">Actions</h3>
         <div className="flex flex-wrap gap-2">
-          {user?.isAdmin && equipment.status !== "inRepair" && equipment.status !== "retired" && (
+          {canManage && equipment.status !== "inRepair" && equipment.status !== "retired" && (
             <Btn onClick={() => setShowAssign(true)} disabled={acting} color="blue">
               {equipment.status === "checkedOut" ? "Reassign" : "Assign to Employee"}
             </Btn>
@@ -278,7 +299,7 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
           {canReturn && activeCheckout && (
             <Btn onClick={returnEquipment} disabled={acting} color="green">Return Equipment</Btn>
           )}
-          {equipment.status !== "retired" && !openRepair && (
+          {equipment.status !== "retired" && equipment.status !== "inRepair" && !openRepair && (
             <Btn onClick={() => setShowReport(true)} disabled={acting} color="yellow">Report Issue</Btn>
           )}
           {openRepair && equipment.status !== "retired" && (
@@ -286,13 +307,16 @@ export default function EquipmentDetailPage({ params }: { params: Promise<{ id: 
               Repair {openRepair.status}
             </span>
           )}
-          {user?.isAdmin && equipment.status === "inRepair" && openRepair && (
+          {canManage && equipment.status === "inRepair" && openRepair && (
             <Btn onClick={resolveRepair} disabled={acting} color="green">Mark Repair Complete</Btn>
           )}
-          {user?.isAdmin && (
+          {canManage && (
             equipment.status === "retired"
               ? <Btn onClick={unretireEquipment} disabled={acting} color="blue">Reactivate</Btn>
               : <Btn onClick={() => setShowRetire(true)} disabled={acting} color="red">Retire</Btn>
+          )}
+          {can(user, "equipment.delete") && (
+            <Btn onClick={deleteEquipment} disabled={acting} color="red">Delete</Btn>
           )}
         </div>
       </div>
