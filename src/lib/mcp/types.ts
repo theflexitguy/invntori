@@ -13,6 +13,8 @@ export interface ToolContext {
   auth: () => Auth;
   /** Calls a Firebase callable function as the caller (their ID token). */
   callFunction: (name: string, data: Record<string, unknown>) => Promise<unknown>;
+  /** Public origin of this request; icons in `serverInfo` are served from it. */
+  origin?: string;
 }
 
 export interface McpTool {

@@ -1,4 +1,5 @@
 import { can } from "@/lib/permissions";
+import { SERVER_INFO, serverInfoFor } from "@/lib/mcp/identity";
 import type { McpCaller } from "@/lib/mcp/auth";
 import { ToolError, type McpTool, type ToolArgs, type ToolContext } from "@/lib/mcp/types";
 import { inventoryTools } from "@/lib/mcp/tools/inventory";
@@ -7,7 +8,7 @@ import { assetTools } from "@/lib/mcp/tools/assets";
 import { orderTools } from "@/lib/mcp/tools/orders";
 import { reportTools } from "@/lib/mcp/tools/reports";
 
-export const SERVER_INFO = { name: "invntori", version: "2.0.0" };
+export { SERVER_INFO };
 export const PROTOCOL_VERSION = "2024-11-05";
 
 export const ALL_TOOLS: readonly McpTool[] = [...peopleTools, ...inventoryTools, ...orderTools, ...assetTools, ...reportTools];
@@ -59,7 +60,7 @@ export async function handleRpc(msg: RpcRequest, ctx: ToolContext): Promise<RpcR
       return ok({
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
-        serverInfo: SERVER_INFO,
+        serverInfo: serverInfoFor(ctx.origin),
         instructions: `Signed in as ${ctx.caller.name} (${ctx.caller.email}). Every tool acts as this user, inside their company, with their app permissions.`,
       });
     case "ping":

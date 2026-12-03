@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminProjectId, getAdminAuth, getAdminDb } from "@/lib/firebase-admin";
 import { adminAuthDeps, authenticateMcpCaller, bearerToken, McpAuthError, type McpCaller } from "@/lib/mcp/auth";
-import { callableInvoker, handleRpc, PROTOCOL_VERSION, SERVER_INFO, type RpcRequest } from "@/lib/mcp/server";
+import { callableInvoker, handleRpc, PROTOCOL_VERSION, type RpcRequest } from "@/lib/mcp/server";
+import { serverInfoFor } from "@/lib/mcp/identity";
+import { renderLandingPage, wantsLandingPage } from "@/lib/mcp/landing";
 import type { ToolContext } from "@/lib/mcp/types";
 import { adminOAuthDeps, idTokenMinter } from "@/lib/oauth/admin";
 import { bearerChallenge, isServerConfigError, requestOrigin } from "@/lib/oauth/config";
@@ -10,13 +12,25 @@ import { authenticateOAuthCaller, isOAuthAccessToken } from "@/lib/oauth/server"
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-export async function GET() {
-  return NextResponse.json({
-    ...SERVER_INFO,
-    protocolVersion: PROTOCOL_VERSION,
-    transport: "http",
-    auth: "OAuth 2.1 (add this URL to your bot as a custom connector and press Connect), or Authorization: Bearer <Firebase ID token of an active inventory employee>",
-  });
+/** Both responses depend on who is asking, so shared caches must keep them apart. */
+const VARY = "Accept, User-Agent, Authorization, Sec-Fetch-Dest";
+
+export async function GET(req: NextRequest) {
+  const origin = requestOrigin(req.headers, req.url);
+  if (wantsLandingPage(req.headers)) {
+    return new NextResponse(renderLandingPage(origin), {
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", Vary: VARY },
+    });
+  }
+  return NextResponse.json(
+    {
+      ...serverInfoFor(origin),
+      protocolVersion: PROTOCOL_VERSION,
+      transport: "http",
+      auth: "OAuth 2.1 (add this URL to your bot as a custom connector and press Connect), or Authorization: Bearer <Firebase ID token of an active inventory employee>",
+    },
+    { headers: { Vary: VARY } }
+  );
 }
 
 /** OAuth access tokens issued by /api/oauth/token; anything else is treated as a Firebase ID token, as before. */
