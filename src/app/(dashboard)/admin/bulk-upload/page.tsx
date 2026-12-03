@@ -2,15 +2,20 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  collection, doc, getDocs, writeBatch, serverTimestamp, Timestamp, increment,
+  arrayUnion, collection, doc, getDocs, writeBatch, serverTimestamp, Timestamp, increment,
 } from "firebase/firestore";
 import { useRouter } from "next/navigation";
 import { db, createEmployeeAuthUser, sendEmployeePasswordReset } from "@/lib/firebase";
 import {
   importedEmployeeDoc,
   importEmployeeRow,
+  inventoryImportFingerprint,
+  inventoryImportWrites,
+  packBatches,
   planInventoryImport,
   randomPassword,
+  readImportIDs,
+  resolveInventoryImportRun,
   summarizeEmployeeImport,
   validateEmployeeRows,
   type EmployeeImportResult,
@@ -349,6 +354,7 @@ export default function BulkUploadPage() {
   const [uploading, setUploading] = useState(false);
   const [result, setResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [offerRepeat, setOfferRepeat] = useState(false);
 
   useEffect(() => {
     if (user && !can(user, "company.bulkUpload")) router.replace("/admin");
@@ -372,7 +378,7 @@ export default function BulkUploadPage() {
 
   function reset() {
     setEmployeeRows([]); setInventoryRows([]); setVehicleRows([]);
-    setConfirmed(false); setResult(null); setError(null);
+    setConfirmed(false); setResult(null); setError(null); setOfferRepeat(false);
   }
 
   function handleFile(content: string) {
@@ -427,56 +433,69 @@ export default function BulkUploadPage() {
    * the warehouse stock doc uses the product ID, so imported items can be
    * requested, reordered and show their threshold. New products are also
    * stocked at 0 in every other warehouse, as Add Product does.
+   *
+   * Rerunning the same file after a failure only adds what the failed run did
+   * not (see resolveInventoryImportRun). `again` deliberately adds it all once
+   * more, for when the same stock really arrived twice.
    */
-  async function uploadInventory() {
+  async function uploadInventory(again = false) {
     if (!user?.companyID || !warehouseID) return;
     const cid = user.companyID;
-    setUploading(true); setError(null);
+    setUploading(true); setError(null); setResult(null); setOfferRepeat(false);
     try {
-      const [productSnap, warehouseSnap] = await Promise.all([
+      const [productSnap, warehouseSnap, stockSnap, fingerprint] = await Promise.all([
         getDocs(collection(db, "companies", cid, "products")),
         getDocs(collection(db, "companies", cid, "warehouses")),
+        getDocs(collection(db, "companies", cid, "warehouses", warehouseID, "inventory")),
+        inventoryImportFingerprint(warehouseID, inventoryRows),
       ]);
       const plan = planInventoryImport(
         inventoryRows,
         productSnap.docs.map((d) => ({ id: d.id, name: String(d.data().name ?? "") })),
         () => doc(collection(db, "companies", cid, "products")).id
       );
-      const ops: ((b: ReturnType<typeof writeBatch>) => void)[] = [];
-      for (const p of plan.newProducts) {
-        ops.push((b) => b.set(doc(db, "companies", cid, "products", p.id), { ...p.data, createdAt: serverTimestamp() }));
-        for (const w of warehouseSnap.docs) {
-          if (w.id === warehouseID) continue;
-          ops.push((b) =>
-            b.set(doc(db, "companies", cid, "warehouses", w.id, "inventory", p.id), {
-              name: p.data.name, category: p.data.category, unit: p.data.unit,
-              reorderThreshold: p.data.reorderThreshold, quantity: 0,
-            })
-          );
-        }
-      }
-      const created = new Map(plan.newProducts.map((p) => [p.id, p.data]));
-      for (const s of plan.stock) {
-        const fresh = created.get(s.productID);
-        ops.push((b) =>
-          b.set(
-            doc(db, "companies", cid, "warehouses", warehouseID, "inventory", s.productID),
-            {
-              name: s.name, category: s.category, unit: s.unit, warehouseID, details: s.details,
-              quantity: increment(s.quantity),
-              ...(fresh ? { reorderThreshold: fresh.reorderThreshold } : {}),
-            },
-            { merge: true }
-          )
+      const applied = new Map(stockSnap.docs.map((d) => [d.id, readImportIDs(d.data())]));
+      const run = resolveInventoryImportRun(fingerprint, plan, applied, again);
+      const plural = (n: number, word: string) => `${n} ${word}${n !== 1 ? "s" : ""}`;
+
+      if (run.pending.length === 0) {
+        setError(
+          `This file was already imported into this warehouse (${plural(run.skipped.length, "item")}). Nothing was added. ` +
+            "If this stock really arrived again, import it again as new stock."
         );
+        setOfferRepeat(true);
+        return;
       }
-      for (let i = 0; i < ops.length; i += 400) {
-        const batch = writeBatch(db);
-        ops.slice(i, i + 400).forEach((op) => op(batch));
-        await batch.commit();
+
+      const groups = inventoryImportWrites(
+        plan,
+        run,
+        { warehouseID, allWarehouseIDs: warehouseSnap.docs.map((w) => w.id) },
+        { increment, addImportID: (id) => arrayUnion(id), now: serverTimestamp }
+      );
+      let written = 0;
+      try {
+        for (const writes of packBatches(groups)) {
+          const batch = writeBatch(db);
+          for (const w of writes) {
+            const ref = doc(db, "companies", cid, ...w.path);
+            if (w.merge) batch.set(ref, w.data, { merge: true });
+            else batch.set(ref, w.data);
+          }
+          await batch.commit();
+          written += writes.filter((w) => w.path[0] === "warehouses" && w.path[1] === warehouseID).length;
+        }
+      } catch (e) {
+        setError(
+          `Upload stopped: ${(e as Error).message}. ${plural(written, "item")} of ${run.pending.length} were added before it stopped. ` +
+            "Upload the same file again to add the rest; items already added will be skipped."
+        );
+        return;
       }
-      const count = plan.stock.length;
-      setResult(`${count} item${count !== 1 ? "s" : ""} added to inventory (${plan.newProducts.length} new catalog product${plan.newProducts.length !== 1 ? "s" : ""}).`);
+
+      const created = plan.newProducts.filter((p) => run.pending.some((s) => s.productID === p.id)).length;
+      const skippedNote = run.skipped.length > 0 ? ` ${plural(run.skipped.length, "item")} already added by an earlier run of this file ${run.skipped.length !== 1 ? "were" : "was"} skipped.` : "";
+      setResult(`${plural(run.pending.length, "item")} added to inventory (${plural(created, "new catalog product")}).${skippedNote}`);
       setInventoryRows([]);
     } catch (e) {
       setError(`Upload failed: ${(e as Error).message}`);
@@ -676,6 +695,15 @@ export default function BulkUploadPage() {
           <XCircleIcon className="w-5 h-5 text-[#FF453A] shrink-0 mt-0.5" />
           <p className="text-[15px] text-[#FF453A]">{error}</p>
         </div>
+      )}
+      {offerRepeat && mode === "Inventory" && (
+        <button
+          onClick={() => uploadInventory(true)}
+          disabled={uploading}
+          className="mt-3 w-full py-3 rounded-[14px] text-[17px] font-medium bg-[#FF9F0A]/15 text-[#FF9F0A] active:bg-[#FF9F0A]/25 transition-colors disabled:opacity-40"
+        >
+          Import Again as New Stock
+        </button>
       )}
     </div>
   );
