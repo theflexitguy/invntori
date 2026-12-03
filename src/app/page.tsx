@@ -2,6 +2,7 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
+import { homeRouteFor } from "@/lib/menus";
 
 export default function Root() {
   const { user, loading } = useAuth();
@@ -9,7 +10,7 @@ export default function Root() {
 
   useEffect(() => {
     if (!loading) {
-      router.replace(user ? "/dashboard" : "/login");
+      router.replace(user ? homeRouteFor(user) : "/login");
     }
   }, [user, loading, router]);
 

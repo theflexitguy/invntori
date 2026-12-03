@@ -12,7 +12,8 @@ import { tabsFor, isActivePath } from "./nav";
 export function MobileTabBar() {
   const pathname = usePathname();
   const { user } = useAuth();
-  const tabs = tabsFor(!!user?.isAdmin);
+  if (!user) return null;
+  const tabs = tabsFor(user);
 
   return (
     <nav

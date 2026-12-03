@@ -2,14 +2,19 @@
 
 import { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import { onAuthStateChanged, signOut as firebaseSignOut, User } from "firebase/auth";
-import { doc, getDoc } from "firebase/firestore";
-import { auth, db } from "@/lib/firebase";
+import { auth } from "@/lib/firebase";
+import { findEmployeeRecord, rememberCompany } from "@/lib/employee-lookup";
+import { sessionFromEmployee } from "@/lib/employee-records";
 import type { AppUser } from "@/lib/types";
+
+export type AuthIssue = "deactivated" | "no-employee" | null;
 
 interface AuthContextValue {
   user: AppUser | null;
   firebaseUser: User | null;
   loading: boolean;
+  /** Why the last sign-in was rejected, for the login screen. */
+  issue: AuthIssue;
   signOut: () => Promise<void>;
 }
 
@@ -17,6 +22,7 @@ const AuthContext = createContext<AuthContextValue>({
   user: null,
   firebaseUser: null,
   loading: true,
+  issue: null,
   signOut: async () => {},
 });
 
@@ -24,6 +30,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [user, setUser] = useState<AppUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const [issue, setIssue] = useState<AuthIssue>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
@@ -35,67 +42,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      // Resolve companyID from localStorage (set during login)
-      const companyID = localStorage.getItem("companyID") ?? "";
-
-      if (!companyID) {
-        // Authenticated but no company found — still let them through with minimal profile
-        // so the dashboard can decide what to show
-        setUser({
-          uid: fbUser.uid,
-          email: fbUser.email,
-          displayName: fbUser.displayName,
-          companyID: "",
-          isAdmin: false,
-          isManager: false,
-          managePermissions: [],
-          officeIDs: [],
-        });
-        setLoading(false);
-        return;
-      }
-
+      const cachedCompanyID = localStorage.getItem("companyID");
       try {
-        const employeeDoc = await getDoc(
-          doc(db, "companies", companyID, "Employees", fbUser.uid)
-        );
-
-        if (employeeDoc.exists()) {
-          const data = employeeDoc.data();
-          setUser({
-            uid: fbUser.uid,
-            email: fbUser.email,
-            displayName: data.name ?? fbUser.displayName,
-            companyID,
-            isAdmin: data.isAdmin === true,
-            isManager: data.isManager === true,
-            managePermissions: data.managePermissions ?? [],
-            officeIDs: data.officeIDs ?? [],
-          });
-        } else {
-          // Employee doc missing or no permission — create minimal user so we don't
-          // boot them back to login on every page load
-          setUser({
-            uid: fbUser.uid,
-            email: fbUser.email,
-            displayName: fbUser.displayName,
-            companyID,
-            isAdmin: false,
-            isManager: false,
-            managePermissions: [],
-            officeIDs: [],
-          });
+        const record = await findEmployeeRecord(fbUser.uid, cachedCompanyID);
+        if (!record) {
+          setIssue("no-employee");
+          localStorage.removeItem("companyID");
+          await firebaseSignOut(auth);
+          return;
         }
+        const session = sessionFromEmployee(fbUser.uid, record.data, fbUser);
+        // iOS signs deactivated employees straight back out.
+        if (!session.isActive) {
+          setIssue("deactivated");
+          localStorage.removeItem("companyID");
+          await firebaseSignOut(auth);
+          return;
+        }
+        const companyID = (typeof record.data.companyID === "string" && record.data.companyID) || record.companyID;
+        localStorage.setItem("companyID", companyID);
+        void rememberCompany(fbUser.uid, companyID);
+        setIssue(null);
+        setUser({
+          ...session,
+          displayName: session.name || fbUser.displayName,
+          email: session.email ?? fbUser.email,
+          companyID,
+          employeeDocID: record.id,
+        });
       } catch {
-        // Firestore read failed (likely security rules) — still allow access
-        // since Firebase Auth itself succeeded
+        // Firestore unreachable: keep the session but grant no permissions.
         setUser({
           uid: fbUser.uid,
+          name: fbUser.displayName ?? "",
           email: fbUser.email,
           displayName: fbUser.displayName,
-          companyID,
+          companyID: cachedCompanyID ?? "",
+          employeeDocID: fbUser.uid,
           isAdmin: false,
           isManager: false,
+          isActive: true,
           managePermissions: [],
           officeIDs: [],
         });
@@ -114,7 +100,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, firebaseUser, loading, signOut }}>
+    <AuthContext.Provider value={{ user, firebaseUser, loading, issue, signOut }}>
       {children}
     </AuthContext.Provider>
   );

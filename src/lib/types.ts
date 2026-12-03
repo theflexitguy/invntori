@@ -1,4 +1,5 @@
 import type { Timestamp } from "firebase/firestore";
+import type { EmployeeSession } from "@/lib/employee-records";
 
 // ── Inventory ──────────────────────────────────────────────────────────────
 export interface FirestoreInventoryItem {
@@ -245,13 +246,9 @@ export interface InventoryRequest {
 }
 
 // ── Auth context ───────────────────────────────────────────────────────────
-export interface AppUser {
-  uid: string;
-  email: string | null;
+export interface AppUser extends EmployeeSession {
   displayName: string | null;
   companyID: string;
-  isAdmin: boolean;
-  isManager: boolean;
-  managePermissions: string[];
-  officeIDs: string[];
+  /** Usually the uid; older records use an auto ID with a `uid` field. */
+  employeeDocID: string;
 }

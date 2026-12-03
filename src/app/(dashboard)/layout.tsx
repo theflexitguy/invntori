@@ -1,20 +1,24 @@
 "use client";
 
 import { useEffect } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
 import { AppShell } from "@/components/layout/AppShell";
 import { Spinner } from "@/components/ui/Spinner";
+import { canAccessRoute } from "@/lib/route-access";
+import { homeRouteFor } from "@/lib/menus";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
   const router = useRouter();
+  const pathname = usePathname();
+  const allowed = !!user && canAccessRoute(user, pathname);
 
   useEffect(() => {
-    if (!loading && !user) {
-      router.replace("/login");
-    }
-  }, [user, loading, router]);
+    if (loading) return;
+    if (!user) router.replace("/login");
+    else if (!allowed) router.replace(homeRouteFor(user));
+  }, [user, loading, allowed, router]);
 
   if (loading) {
     return (
@@ -24,7 +28,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     );
   }
 
-  if (!user) return null;
+  if (!user || !allowed) return null;
 
   return <AppShell>{children}</AppShell>;
 }

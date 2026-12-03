@@ -1,6 +1,7 @@
-import { initializeApp, getApps } from "firebase/app";
-import { getAuth } from "firebase/auth";
+import { initializeApp, getApps, getApp } from "firebase/app";
+import { getAuth, createUserWithEmailAndPassword, signOut } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
+import { getFunctions } from "firebase/functions";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -11,7 +12,24 @@ const firebaseConfig = {
   appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
 };
 
-const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+const app = getApps().find((a) => a.name === "[DEFAULT]") ?? initializeApp(firebaseConfig);
 
 export const auth = getAuth(app);
 export const db = getFirestore(app);
+export const functions = getFunctions(app);
+
+const CREATOR_APP = "employee-creator";
+
+/**
+ * Creates a Firebase Auth account for a new employee on a secondary app
+ * instance, so the signed-in admin's own session is left untouched.
+ */
+export async function createEmployeeAuthUser(email: string, password: string): Promise<string> {
+  const creatorApp = getApps().some((a) => a.name === CREATOR_APP)
+    ? getApp(CREATOR_APP)
+    : initializeApp(firebaseConfig, CREATOR_APP);
+  const creatorAuth = getAuth(creatorApp);
+  const cred = await createUserWithEmailAndPassword(creatorAuth, email, password);
+  await signOut(creatorAuth);
+  return cred.user.uid;
+}
