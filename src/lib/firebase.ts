@@ -1,5 +1,5 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { getAuth, createUserWithEmailAndPassword, signOut } from "firebase/auth";
+import { getAuth, createUserWithEmailAndPassword, sendPasswordResetEmail, signOut } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
 import { getFunctions } from "firebase/functions";
 
@@ -32,4 +32,9 @@ export async function createEmployeeAuthUser(email: string, password: string): P
   const cred = await createUserWithEmailAndPassword(creatorAuth, email, password);
   await signOut(creatorAuth);
   return cred.user.uid;
+}
+
+/** Emails the employee a link to choose their own password. */
+export async function sendEmployeePasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email);
 }

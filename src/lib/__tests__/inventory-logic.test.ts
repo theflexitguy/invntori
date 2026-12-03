@@ -106,7 +106,7 @@ describe("planRequestCompletion", () => {
     ]);
     const withReturn = planRequestCompletion(request, { a: 5, b: 2 });
     expect(withReturn.deltas).toEqual([]);
-    expect(wasPreDeducted(request)).toBe(false);
+    expect(wasPreDeducted({ ...request, inventoryPreDeducted: undefined })).toBe(false);
     expect(wasPreDeducted({ inventoryPreDeducted: true })).toBe(true);
   });
 

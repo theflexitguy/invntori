@@ -2,10 +2,16 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  collection, doc, getDocs, writeBatch, serverTimestamp, Timestamp,
+  collection, doc, getDocs, writeBatch, serverTimestamp, Timestamp, increment,
 } from "firebase/firestore";
 import { useRouter } from "next/navigation";
-import { db } from "@/lib/firebase";
+import { db, createEmployeeAuthUser, sendEmployeePasswordReset } from "@/lib/firebase";
+import {
+  importedEmployeeDoc,
+  planInventoryImport,
+  randomPassword,
+  validateEmployeeRows,
+} from "@/lib/bulk-import";
 import { useAuth } from "@/context/AuthContext";
 import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
@@ -157,7 +163,7 @@ function parseInventory(raw: string, warehouseID: string): InventoryRow[] {
     else if (isNaN(quantity) || quantity < 0) error = "quantity must be a number";
     else if (!unit) error = "unit is required";
     else if (!warehouseID) error = "select a warehouse first";
-    return { name, category, quantity: isNaN(quantity) ? 0 : quantity, unit, reorderThreshold: isNaN(reorderThreshold) ? 0 : reorderThreshold, customFields, error };
+    return { name, category, quantity: isNaN(quantity) ? 0 : Math.floor(quantity), unit, reorderThreshold: isNaN(reorderThreshold) ? 0 : reorderThreshold, customFields, error };
   });
 }
 
@@ -331,6 +337,7 @@ export default function BulkUploadPage() {
   const [warehouses, setWarehouses] = useState<{ id: string; name: string }[]>([]);
   const [warehouseID, setWarehouseID] = useState("");
 
+  const [existingEmails, setExistingEmails] = useState<string[]>([]);
   const [employeeRows, setEmployeeRows] = useState<EmployeeRow[]>([]);
   const [inventoryRows, setInventoryRows] = useState<InventoryRow[]>([]);
   const [vehicleRows, setVehicleRows] = useState<VehicleRow[]>([]);
@@ -343,6 +350,13 @@ export default function BulkUploadPage() {
   useEffect(() => {
     if (user && !can(user, "company.bulkUpload")) router.replace("/admin");
   }, [user, router]);
+
+  useEffect(() => {
+    if (!user?.companyID) return;
+    getDocs(collection(db, "companies", user.companyID, "Employees")).then(snap => {
+      setExistingEmails(snap.docs.map(d => String(d.data().email ?? "")).filter(Boolean));
+    });
+  }, [user]);
 
   useEffect(() => {
     if (!user?.companyID) return;
@@ -361,62 +375,102 @@ export default function BulkUploadPage() {
   function handleFile(content: string) {
     reset();
     if (mode === "Employees") {
-      setEmployeeRows(
-        parseEmployees(content).map((r) =>
-          !r.error && r.role === "admin" && !user?.isAdmin ? { ...r, error: "Only admins can add admins" } : r
-        )
-      );
+      setEmployeeRows(user ? validateEmployeeRows(parseEmployees(content), user, existingEmails) : []);
     } else if (mode === "Inventory") setInventoryRows(parseInventory(content, warehouseID));
     else setVehicleRows(parseFleet(content));
   }
 
   // ── Upload handlers ────────────────────────────────────────────────────
 
+  /**
+   * Each employee gets a real Firebase Auth account (random password, then a
+   * reset email) and a record at Employees/{uid} with that uid, like Add
+   * Employee. Rows are processed one at a time so a failure only skips that row.
+   */
   async function uploadEmployees() {
     if (!user?.companyID) return;
+    const cid = user.companyID;
     setUploading(true); setError(null);
-    const batch = writeBatch(db);
     let count = 0;
+    const failed: string[] = [];
     for (const row of employeeRows.filter(r => !r.error)) {
-      const ref = doc(collection(db, "companies", user.companyID, "Employees"));
-      batch.set(ref, {
-        name: row.name, email: row.email,
-        isAdmin: row.role === "admin", isManager: row.role === "manager",
-        companyID: user.companyID, isActive: true,
-        inviteStatus: "pending", invitedAt: serverTimestamp(), aiConsentAccepted: false,
-        ...(Object.keys(row.customFields).length ? { customFields: row.customFields } : {}),
-      });
-      count++;
+      const email = row.email.trim().toLowerCase();
+      try {
+        const uid = await createEmployeeAuthUser(email, randomPassword((n) => crypto.getRandomValues(new Uint8Array(n))));
+        const batch = writeBatch(db);
+        batch.set(doc(db, "companies", cid, "Employees", uid), importedEmployeeDoc(row, user, { uid, companyID: cid }, serverTimestamp()));
+        batch.set(doc(db, "userCompanyIndex", uid), { companyID: cid, updatedAt: Timestamp.now() }, { merge: true });
+        await batch.commit();
+        count++;
+        try { await sendEmployeePasswordReset(email); } catch { /* the employee can use "forgot password" */ }
+      } catch (e) {
+        const code = (e as { code?: string }).code;
+        failed.push(`${email}: ${code === "auth/email-already-in-use" ? "a sign-in account already exists for this email; add them with Add Employee instead" : (e as Error).message}`);
+      }
     }
-    try {
-      await batch.commit();
-      setResult(`${count} employee${count !== 1 ? "s" : ""} added. They will need to set a password before signing in.`);
+    if (count > 0) {
+      setResult(`${count} employee${count !== 1 ? "s" : ""} added. A password-setup email was sent to each.`);
       setEmployeeRows([]);
-    } catch (e) {
-      setError(`Upload failed: ${(e as Error).message}`);
-    } finally {
-      setUploading(false); setConfirmed(false);
     }
+    if (failed.length) setError(`${failed.length} not added — ${failed.join("; ")}`);
+    setUploading(false); setConfirmed(false);
   }
 
+  /**
+   * Rows resolve to catalog products (existing by name, or newly created), and
+   * the warehouse stock doc uses the product ID, so imported items can be
+   * requested, reordered and show their threshold. New products are also
+   * stocked at 0 in every other warehouse, as Add Product does.
+   */
   async function uploadInventory() {
     if (!user?.companyID || !warehouseID) return;
+    const cid = user.companyID;
     setUploading(true); setError(null);
-    const batch = writeBatch(db);
-    let count = 0;
-    for (const row of inventoryRows.filter(r => !r.error)) {
-      const ref = doc(collection(db, "companies", user.companyID, "warehouses", warehouseID, "inventory"));
-      batch.set(ref, {
-        name: row.name, category: row.category,
-        quantity: row.quantity, unit: row.unit,
-        reorderThreshold: row.reorderThreshold,
-        warehouseID, details: row.customFields,
-      });
-      count++;
-    }
     try {
-      await batch.commit();
-      setResult(`${count} item${count !== 1 ? "s" : ""} added to inventory.`);
+      const [productSnap, warehouseSnap] = await Promise.all([
+        getDocs(collection(db, "companies", cid, "products")),
+        getDocs(collection(db, "companies", cid, "warehouses")),
+      ]);
+      const plan = planInventoryImport(
+        inventoryRows,
+        productSnap.docs.map((d) => ({ id: d.id, name: String(d.data().name ?? "") })),
+        () => doc(collection(db, "companies", cid, "products")).id
+      );
+      const ops: ((b: ReturnType<typeof writeBatch>) => void)[] = [];
+      for (const p of plan.newProducts) {
+        ops.push((b) => b.set(doc(db, "companies", cid, "products", p.id), { ...p.data, createdAt: serverTimestamp() }));
+        for (const w of warehouseSnap.docs) {
+          if (w.id === warehouseID) continue;
+          ops.push((b) =>
+            b.set(doc(db, "companies", cid, "warehouses", w.id, "inventory", p.id), {
+              name: p.data.name, category: p.data.category, unit: p.data.unit,
+              reorderThreshold: p.data.reorderThreshold, quantity: 0,
+            })
+          );
+        }
+      }
+      const created = new Map(plan.newProducts.map((p) => [p.id, p.data]));
+      for (const s of plan.stock) {
+        const fresh = created.get(s.productID);
+        ops.push((b) =>
+          b.set(
+            doc(db, "companies", cid, "warehouses", warehouseID, "inventory", s.productID),
+            {
+              name: s.name, category: s.category, unit: s.unit, warehouseID, details: s.details,
+              quantity: increment(s.quantity),
+              ...(fresh ? { reorderThreshold: fresh.reorderThreshold } : {}),
+            },
+            { merge: true }
+          )
+        );
+      }
+      for (let i = 0; i < ops.length; i += 400) {
+        const batch = writeBatch(db);
+        ops.slice(i, i + 400).forEach((op) => op(batch));
+        await batch.commit();
+      }
+      const count = plan.stock.length;
+      setResult(`${count} item${count !== 1 ? "s" : ""} added to inventory (${plan.newProducts.length} new catalog product${plan.newProducts.length !== 1 ? "s" : ""}).`);
       setInventoryRows([]);
     } catch (e) {
       setError(`Upload failed: ${(e as Error).message}`);
