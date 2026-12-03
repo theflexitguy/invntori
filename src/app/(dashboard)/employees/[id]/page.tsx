@@ -12,7 +12,7 @@ import {
   SlidersIcon,
 } from "@/components/layout/nav";
 import { EditEmployeeSheet } from "./EditEmployeeSheet";
-import { MANAGE_PERMISSIONS, can, parseManagePermissions } from "@/lib/permissions";
+import { MANAGE_PERMISSIONS, can, canModifyEmployee, parseManagePermissions } from "@/lib/permissions";
 import { employeeUpdate, type EmployeeForm } from "@/lib/employee-records";
 import type { Employee, Office } from "@/lib/types";
 
@@ -102,20 +102,22 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   const granted = new Set(parseManagePermissions(employee));
   const grantedPermissions = MANAGE_PERMISSIONS.filter((p) => granted.has(p.key));
   const customFields = Object.entries(employee.customFields ?? {});
+  const canModify = !!user && canModifyEmployee(user, employee);
+  const isSelf = employee.id === user?.employeeDocID;
 
   return (
     <div className="px-4 sm:px-6 xl:px-8 pt-1 pb-6 w-full">
       <LargeTitle title="Employee Details" />
 
-      {user && (
-        <div className="grid grid-cols-2 gap-3 mb-5">
+      {canModify && (
+        <div className={`grid ${isSelf ? "grid-cols-1" : "grid-cols-2"} gap-3 mb-5`}>
           <button
             onClick={() => setShowEdit(true)}
             className="py-3 rounded-[12px] text-[17px] font-medium bg-[#0A84FF]/15 text-[#0A84FF] active:bg-[#0A84FF]/25 transition-colors"
           >
             Edit
           </button>
-          <button
+          {!isSelf && <button
             onClick={toggleActive}
             disabled={acting}
             className={`py-3 rounded-[12px] text-[17px] font-medium transition-colors disabled:opacity-50 ${
@@ -125,13 +127,13 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
             }`}
           >
             {acting ? "…" : isActive ? "Deactivate" : "Reactivate"}
-          </button>
+          </button>}
         </div>
       )}
 
       {error && <p className="text-[#FF453A] text-[15px] mb-4">{error}</p>}
 
-      {can(user, "employees.delete") && employee.id !== user?.employeeDocID && (
+      {canModify && can(user, "employees.delete") && !isSelf && (
         <div className="mb-5">
           {confirmDelete ? (
             <div className="grid grid-cols-2 gap-3">
@@ -179,13 +181,13 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
             Icon={PersonGroupIcon}
             iconClass="text-[#BF5AF2]"
             label="Admin"
-            trailing={<Switch checked={!!employee.isAdmin} onChange={() => setShowEdit(true)} label="Admin" />}
+            trailing={<Switch checked={!!employee.isAdmin} onChange={() => canModify && setShowEdit(true)} label="Admin" />}
           />
           <InfoRow
             Icon={PeopleIcon}
             iconClass="text-[#30D158]"
             label="Manager"
-            trailing={<Switch checked={!!employee.isManager} onChange={() => setShowEdit(true)} label="Manager" />}
+            trailing={<Switch checked={!!employee.isManager} onChange={() => canModify && setShowEdit(true)} label="Manager" />}
           />
         </CardSection>
 
@@ -250,7 +252,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
         </CardSection>
       </div>
 
-      {showEdit && (
+      {showEdit && canModify && (
         <EditEmployeeSheet
           employee={employee}
           offices={offices}
