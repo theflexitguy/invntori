@@ -3,8 +3,10 @@ import { can, canModifyEmployee, MANAGE_PERMISSIONS, isManagePermission } from "
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   employeeUpdate,
+  isOwnRecord,
   newEmployeeDoc,
   readNotificationPreferences,
+  selfEditViolation,
   sessionFromEmployee,
   type EmployeeForm,
 } from "@/lib/employee-records";
@@ -182,7 +184,8 @@ export const peopleTools: McpTool[] = [
   },
   {
     name: "update_employee",
-    description: "Edit an employee's name, email, role, permissions, offices or custom fields. Omitted fields are unchanged.",
+    description:
+      "Edit an employee's name, email, role, permissions, offices or custom fields. Omitted fields are unchanged. Only admins can change their own role or permissions.",
     inputSchema: { type: "object", properties: { employeeID: schema.string("Employee document ID / uid"), ...employeeProps }, required: ["employeeID"] },
     capability: "employees.manage",
     handler: async (args, ctx) => {
@@ -213,7 +216,10 @@ export const peopleTools: McpTool[] = [
               ? current.fieldroutesEmployeeID
               : null,
       };
-      const { data, remove } = employeeUpdate(form, ctx.caller, { isAdmin: current.isAdmin === true });
+      const ownRecord = isOwnRecord(ctx.caller, snap.id, current);
+      const violation = selfEditViolation(ctx.caller, current, form, ownRecord);
+      if (violation) throw new ToolError(violation);
+      const { data, remove } = employeeUpdate(form, ctx.caller, { isAdmin: current.isAdmin === true }, { ownRecord });
       if (!form.name) throw new ToolError("Name is required.");
       await ref.update({ ...data, ...Object.fromEntries(remove.map((k) => [k, FieldValue.delete()])) });
       return { id: ref.id, ...data, removed: remove };

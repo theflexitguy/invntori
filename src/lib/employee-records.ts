@@ -108,28 +108,62 @@ export function newEmployeeDoc(
   return data;
 }
 
+/** Whether `docID` / `data` is the editor's own Employees record (stored at their uid or carrying it). */
+export function isOwnRecord(
+  editor: Pick<PermissionSubject, "uid"> & { employeeDocID?: string },
+  docID: string,
+  data: { uid?: unknown }
+): boolean {
+  return docID === editor.uid || data.uid === editor.uid || (!!editor.employeeDocID && docID === editor.employeeDocID);
+}
+
+/**
+ * Non-admins cannot change their own role or permissions: iOS lets anyone
+ * with manageEmployees edit their own record, which would let a manager grant
+ * themselves every permission. Returns why the edit is refused, or null.
+ */
+export function selfEditViolation(
+  editor: PermissionSubject,
+  current: { isAdmin?: unknown; isManager?: unknown; managePermissions?: unknown; managerPermissions?: unknown },
+  form: Pick<EmployeeForm, "isAdmin" | "isManager" | "managePermissions">,
+  ownRecord: boolean
+): string | null {
+  if (!ownRecord || editor.isAdmin) return null;
+  if (form.isAdmin && current.isAdmin !== true) return "Only an admin can change your admin access.";
+  if (form.isManager !== (current.isManager === true)) return "Only an admin can change your own Manager role.";
+  if (!form.isManager) return null;
+  const before = new Set(parseManagePermissions(current));
+  const after = new Set(form.managePermissions);
+  if (after.size !== before.size || [...after].some((k) => !before.has(k))) {
+    return "Only an admin can change your own permissions.";
+  }
+  return null;
+}
+
 /**
  * The update iOS EditEmployeeView writes. Fields in `remove` must be deleted
- * (FieldValue.delete / deleteField) by the caller.
+ * (FieldValue.delete / deleteField) by the caller. When a non-admin edits
+ * their own record, role and permission fields are left exactly as stored.
  */
 export function employeeUpdate(
   form: EmployeeForm,
   editor: PermissionSubject,
-  current: { isAdmin?: boolean }
+  current: { isAdmin?: boolean },
+  opts: { ownRecord?: boolean } = {}
 ): { data: Record<string, unknown>; remove: string[] } {
-  const { isAdmin, isManager } = resolveRole(form, editor, current.isAdmin === true);
   const data: Record<string, unknown> = {
     name: form.name.trim(),
     email: form.email.trim().toLowerCase(),
-    isAdmin,
-    isManager,
-    role: roleFor({ isAdmin, isManager }),
     officeIDs: [...new Set(form.officeIDs)],
     customFields: cleanCustomFields(form.customFields),
   };
   const remove: string[] = [];
-  if (isManager) data.managePermissions = [...new Set(form.managePermissions)];
-  else remove.push("managePermissions", LEGACY_PERMISSIONS_FIELD);
+  if (!(opts.ownRecord && !editor.isAdmin)) {
+    const { isAdmin, isManager } = resolveRole(form, editor, current.isAdmin === true);
+    Object.assign(data, { isAdmin, isManager, role: roleFor({ isAdmin, isManager }) });
+    if (isManager) data.managePermissions = [...new Set(form.managePermissions)];
+    else remove.push("managePermissions", LEGACY_PERMISSIONS_FIELD);
+  }
   if (can(editor, "employees.linkFieldRoutes")) {
     if (form.fieldroutesEmployeeID != null) data.fieldroutesEmployeeID = form.fieldroutesEmployeeID;
     else remove.push("fieldroutesEmployeeID");

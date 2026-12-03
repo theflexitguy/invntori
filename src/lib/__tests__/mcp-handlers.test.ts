@@ -177,3 +177,52 @@ describe("create_employee", () => {
     expect(fake.read("userCompanyIndex/new-uid")).toMatchObject({ companyID: "co" });
   });
 });
+
+describe("update_employee self-escalation", () => {
+  const hr = { uid: "m1", employeeDocID: "m1", isAdmin: false, isManager: true, managePermissions: ["manageEmployees"] };
+  const seed = {
+    [`${CO}/Employees/m1`]: { uid: "m1", name: "Mo", email: "mo@x.com", isManager: true, managePermissions: ["manageEmployees"] },
+    [`${CO}/Employees/e2`]: { uid: "e2", name: "Eve", email: "eve@x.com", isManager: true, managePermissions: [] },
+  };
+
+  it("refuses a manager granting themselves permissions and writes nothing", async () => {
+    const { fake, run } = setup(seed, { caller: hr });
+    await expect(
+      run(peopleTools, "update_employee", { employeeID: "m1", managePermissions: ["manageEmployees", "deleteEmployees", "viewDashboard"] })
+    ).rejects.toThrow(/your own permissions/);
+    expect(fake.read(`${CO}/Employees/m1`)?.managePermissions).toEqual(["manageEmployees"]);
+  });
+
+  it("refuses a manager changing their own Manager flag", async () => {
+    const { run } = setup(seed, { caller: hr });
+    await expect(run(peopleTools, "update_employee", { employeeID: "m1", isManager: false })).rejects.toThrow(/Manager role/);
+  });
+
+  it("catches the caller's own record stored under a different doc ID", async () => {
+    const { run } = setup(
+      { [`${CO}/Employees/legacy`]: { uid: "m1", name: "Mo", isManager: true, managePermissions: ["manageEmployees"] } },
+      { caller: { ...hr, employeeDocID: "legacy" } }
+    );
+    await expect(run(peopleTools, "update_employee", { employeeID: "legacy", managePermissions: ["manageEmployees", "manageFleet"] })).rejects.toThrow(
+      /your own permissions/
+    );
+  });
+
+  it("lets a manager edit their own name without touching their permissions", async () => {
+    const { fake, run } = setup(seed, { caller: hr });
+    await run(peopleTools, "update_employee", { employeeID: "m1", name: "Morgan" });
+    expect(fake.read(`${CO}/Employees/m1`)).toMatchObject({ name: "Morgan", isManager: true, managePermissions: ["manageEmployees"] });
+  });
+
+  it("still lets a manager edit someone else's permissions", async () => {
+    const { fake, run } = setup(seed, { caller: hr });
+    await run(peopleTools, "update_employee", { employeeID: "e2", managePermissions: ["manageEmployees"] });
+    expect(fake.read(`${CO}/Employees/e2`)?.managePermissions).toEqual(["manageEmployees"]);
+  });
+
+  it("lets an admin change a manager's permissions", async () => {
+    const { fake, run } = setup(seed);
+    await run(peopleTools, "update_employee", { employeeID: "m1", managePermissions: ["manageEmployees", "deleteEmployees"] });
+    expect(fake.read(`${CO}/Employees/m1`)?.managePermissions).toEqual(["manageEmployees", "deleteEmployees"]);
+  });
+});
