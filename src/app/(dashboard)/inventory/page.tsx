@@ -1,14 +1,17 @@
 "use client";
 
 import { useEffect, useState, useMemo, useCallback } from "react";
-import { collection, getDocs, addDoc, updateDoc, doc, writeBatch } from "firebase/firestore";
+import { collection, getDocs, updateDoc, doc, writeBatch, serverTimestamp } from "firebase/firestore";
+import Link from "next/link";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can, canSeeWarehouse } from "@/lib/permissions";
+import { planBulkEdit } from "@/lib/inventory-logic";
 import { Spinner } from "@/components/ui/Spinner";
 import { Sheet, SheetActions, PrimaryButton } from "@/components/ui/Sheet";
 import { LargeTitle, Switch, TextAction, SearchField, Pill } from "@/components/ui/ios";
 import { BoxIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon } from "@/components/layout/nav";
-import type { FirestoreInventoryItem, Warehouse, Product, DetailField } from "@/lib/types";
+import type { FirestoreInventoryItem, Warehouse, DetailField } from "@/lib/types";
 
 interface InventoryEntry extends FirestoreInventoryItem {
   warehouseName?: string;
@@ -26,20 +29,37 @@ export default function InventoryPage() {
   const [loading, setLoading] = useState(true);
   const [detail, setDetail] = useState<InventoryEntry | null>(null);
   const [detailFields, setDetailFields] = useState<DetailField[]>([]);
-  const [showProductsMgr, setShowProductsMgr] = useState(false);
-  const [showWarehousesMgr, setShowWarehousesMgr] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(true);
   const [categoriesOpen, setCategoriesOpen] = useState(false);
 
   const load = useCallback(async () => {
     if (!user?.companyID) return;
     const cid = user.companyID;
-    const [whSnap, dfSnap] = await Promise.all([
+    const [whSnap, dfSnap, productSnap] = await Promise.all([
       getDocs(collection(db, "companies", cid, "warehouses")),
       getDocs(collection(db, "companies", cid, "detailFields")),
+      getDocs(collection(db, "companies", cid, "products")),
     ]);
-    const whs: Warehouse[] = whSnap.docs.map((d) => ({ id: d.id, name: d.data().name, ...d.data() }));
+    const whs: Warehouse[] = whSnap.docs
+      .map((d) => ({ id: d.id, name: d.data().name, ...d.data() }) as Warehouse)
+      .filter((w) => canSeeWarehouse(user, w))
+      .sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
     setWarehouses(whs);
+
+    // iOS InventoryListView reads threshold and category from the product and hides retired products.
+    const retired = new Set<string>();
+    const productInfo = new Map<string, { reorderThreshold: number; category: string }>();
+    for (const d of productSnap.docs) {
+      const data = d.data();
+      if (data.isRetired === true) {
+        retired.add(d.id);
+        continue;
+      }
+      productInfo.set(d.id, {
+        reorderThreshold: typeof data.reorderThreshold === "number" ? data.reorderThreshold : 0,
+        category: typeof data.category === "string" ? data.category.trim() : "",
+      });
+    }
     setDetailFields(dfSnap.docs.map((d) => ({ id: d.id, name: d.data().name as string })).sort((a, b) => a.name.localeCompare(b.name)));
 
     const allItems: InventoryEntry[] = [];
@@ -47,13 +67,24 @@ export default function InventoryPage() {
       whs.map(async (wh) => {
         const snap = await getDocs(collection(db, "companies", cid, "warehouses", wh.id!, "inventory"));
         snap.docs.forEach((d) => {
-          allItems.push({ ...d.data(), id: d.id, warehouseID: wh.id, warehouseName: wh.name } as InventoryEntry);
+          if (retired.has(d.id)) return;
+          const data = d.data();
+          const info = productInfo.get(d.id);
+          const category = (typeof data.category === "string" ? data.category.trim() : "") || info?.category || "Uncategorized";
+          allItems.push({
+            ...data,
+            id: d.id,
+            warehouseID: wh.id,
+            warehouseName: wh.name,
+            category,
+            reorderThreshold: info?.reorderThreshold ?? 0,
+          } as InventoryEntry);
         });
       })
     );
     setItems(allItems.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? "")));
     setLoading(false);
-  }, [user?.companyID]);
+  }, [user]);
 
   useEffect(() => {
     if (user?.companyID) load();
@@ -75,12 +106,37 @@ export default function InventoryPage() {
     });
   }, [items, selectedWarehouse, selectedCategory, search, showLowOnly, hideOutOfStock]);
 
-  async function updateItemQty(item: InventoryEntry, newQty: number) {
+  // Logged as a single-item bulk edit so it shows up in Bulk Edit History and Inventory Events like iOS edits do.
+  async function updateItemQty(item: InventoryEntry, newQty: number, notes: string) {
     if (!user?.companyID || !item.warehouseID || !item.id) return;
-    await updateDoc(
-      doc(db, "companies", user.companyID, "warehouses", item.warehouseID, "inventory", item.id),
-      { quantity: newQty }
-    );
+    const cid = user.companyID;
+    const plan = planBulkEdit([
+      {
+        productID: item.id,
+        name: item.name ?? "",
+        unit: item.unit ?? "",
+        category: item.category ?? "",
+        originalQuantity: item.quantity ?? 0,
+        action: "Set",
+        amount: newQty,
+      },
+    ]);
+    const actorName = user.name || user.displayName || user.email || "Unknown";
+    const batch = writeBatch(db);
+    batch.update(doc(db, "companies", cid, "warehouses", item.warehouseID, "inventory", item.id), { quantity: newQty });
+    batch.set(doc(collection(db, "companies", cid, "bulkInventoryEdits")), {
+      createdAt: serverTimestamp(),
+      createdByUID: user.uid,
+      createdByName: actorName,
+      warehouseID: item.warehouseID,
+      warehouseName: item.warehouseName ?? item.warehouseID,
+      companyID: cid,
+      notes,
+      submittedBy: user.uid,
+      submittedByName: actorName,
+      changes: plan.changes,
+    });
+    await batch.commit();
     setItems((prev) =>
       prev.map((i) => i.id === item.id && i.warehouseID === item.warehouseID ? { ...i, quantity: newQty } : i)
     );
@@ -129,21 +185,21 @@ export default function InventoryPage() {
           <option value="all">Warehouse Selection</option>
           {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
         </select>
-        {user?.isAdmin && (
-          <>
-            <button
-              onClick={() => setShowWarehousesMgr(true)}
-              className="shrink-0 bg-[#1C1C1E] rounded-full px-4 py-2 text-[15px] font-medium text-[#0A84FF] active:bg-[#2C2C2E] transition-colors"
-            >
-              Warehouses
-            </button>
-            <button
-              onClick={() => setShowProductsMgr(true)}
-              className="shrink-0 bg-[#1C1C1E] rounded-full px-4 py-2 text-[15px] font-medium text-[#0A84FF] active:bg-[#2C2C2E] transition-colors"
-            >
-              Products
-            </button>
-          </>
+        {can(user, "warehouses.manage") && (
+          <Link
+            href="/admin/warehouses"
+            className="shrink-0 bg-[#1C1C1E] rounded-full px-4 py-2 text-[15px] font-medium text-[#0A84FF] active:bg-[#2C2C2E] transition-colors"
+          >
+            Warehouses
+          </Link>
+        )}
+        {can(user, "products.manage") && (
+          <Link
+            href="/admin/products"
+            className="shrink-0 bg-[#1C1C1E] rounded-full px-4 py-2 text-[15px] font-medium text-[#0A84FF] active:bg-[#2C2C2E] transition-colors"
+          >
+            Products
+          </Link>
         )}
       </div>
 
@@ -234,27 +290,11 @@ export default function InventoryPage() {
         <ItemDetailModal
           item={detail}
           onClose={() => setDetail(null)}
-          isAdmin={!!user?.isAdmin}
+          canAdjustQty={can(user, "inventory.bulkEdit")}
+          canEditDetails={can(user, "products.manage")}
           onUpdateQty={updateItemQty}
           onUpdateDetails={updateItemDetails}
           detailFields={detailFields}
-        />
-      )}
-
-      {showProductsMgr && (
-        <ProductsManagerModal
-          companyID={user!.companyID}
-          items={items}
-          warehouses={warehouses}
-          canDelete={!!(user?.isAdmin || user?.managePermissions?.includes("deleteProducts"))}
-          onClose={() => { setShowProductsMgr(false); load(); }}
-        />
-      )}
-
-      {showWarehousesMgr && (
-        <WarehousesManagerModal
-          companyID={user!.companyID}
-          onClose={() => { setShowWarehousesMgr(false); load(); }}
         />
       )}
     </div>
@@ -264,15 +304,17 @@ export default function InventoryPage() {
 function ItemDetailModal({
   item,
   onClose,
-  isAdmin,
+  canAdjustQty,
+  canEditDetails,
   onUpdateQty,
   onUpdateDetails,
   detailFields,
 }: {
   item: InventoryEntry;
   onClose: () => void;
-  isAdmin?: boolean;
-  onUpdateQty?: (item: InventoryEntry, newQty: number) => Promise<void>;
+  canAdjustQty?: boolean;
+  canEditDetails?: boolean;
+  onUpdateQty?: (item: InventoryEntry, newQty: number, notes: string) => Promise<void>;
   onUpdateDetails?: (item: InventoryEntry, details: Record<string, string>) => Promise<void>;
   detailFields?: DetailField[];
 }) {
@@ -287,18 +329,31 @@ function ItemDetailModal({
   const [editingQty, setEditingQty] = useState(false);
   const [newQtyText, setNewQtyText] = useState(String(qty));
   const [savingQty, setSavingQty] = useState(false);
+  const [qtyNotes, setQtyNotes] = useState("");
+  const [qtyError, setQtyError] = useState<string | null>(null);
 
   const [editingDetails, setEditingDetails] = useState(false);
   const [detailValues, setDetailValues] = useState<Record<string, string>>(item.details ?? {});
   const [savingDetails, setSavingDetails] = useState(false);
 
   async function handleSaveQty() {
-    const newQty = parseInt(newQtyText);
-    if (isNaN(newQty) || newQty < 0 || !onUpdateQty) return;
+    const newQty = Number(newQtyText);
+    if (!Number.isInteger(newQty) || newQty < 0 || !onUpdateQty) {
+      setQtyError("Enter a whole number of 0 or more.");
+      return;
+    }
+    if (!qtyNotes.trim()) {
+      setQtyError("Add a note explaining the adjustment.");
+      return;
+    }
     setSavingQty(true);
+    setQtyError(null);
     try {
-      await onUpdateQty(item, newQty);
+      await onUpdateQty(item, newQty, qtyNotes.trim());
       setEditingQty(false);
+      setQtyNotes("");
+    } catch {
+      setQtyError("Failed to save the adjustment.");
     } finally {
       setSavingQty(false);
     }
@@ -351,7 +406,7 @@ function ItemDetailModal({
               </div>
             )}
           </div>
-          {isAdmin && !editingQty && (
+          {canAdjustQty && !editingQty && (
             <button
               onClick={() => { setNewQtyText(String(item.quantity ?? 0)); setEditingQty(true); }}
               className="mt-3 px-3 py-2 -ml-1 rounded-lg text-xs font-medium text-[#0A84FF] bg-[#0A84FF]/10 border border-[#0A84FF]/20 active:bg-[#0A84FF]/20 transition-colors"
@@ -359,8 +414,14 @@ function ItemDetailModal({
               Adjust Quantity
             </button>
           )}
-          {isAdmin && editingQty && (
+          {canAdjustQty && editingQty && (
             <div className="flex items-center gap-2 mt-3 flex-wrap">
+              <input
+                value={qtyNotes}
+                onChange={(e) => setQtyNotes(e.target.value)}
+                placeholder="Reason for adjustment (required)"
+                className="w-full bg-[#1C1C1E] rounded-[12px] px-3 py-2 text-sm text-white placeholder-gray-600 focus:outline-none"
+              />
               <input
                 type="number"
                 min="0"
@@ -383,6 +444,7 @@ function ItemDetailModal({
               >
                 Cancel
               </button>
+              {qtyError && <p className="w-full text-xs text-red-400">{qtyError}</p>}
             </div>
           )}
         </div>
@@ -417,7 +479,7 @@ function ItemDetailModal({
           <div className="border-t border-[#2C2C2E] pt-4">
             <div className="flex items-center justify-between mb-3">
               <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Details</p>
-              {isAdmin && !editingDetails && (
+              {canEditDetails && !editingDetails && (
                 <button
                   onClick={() => { setDetailValues(item.details ?? {}); setEditingDetails(true); }}
                   className="px-3 py-1.5 -mr-1 text-xs font-medium text-[#0A84FF] rounded-lg active:bg-[#0A84FF]/10 transition-colors"
@@ -478,416 +540,6 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
       <span className="text-gray-500">{label}</span>
       <div>{children}</div>
     </div>
-  );
-}
-
-function ProductsManagerModal({
-  companyID,
-  items,
-  warehouses,
-  canDelete,
-  onClose,
-}: {
-  companyID: string;
-  items: InventoryEntry[];
-  warehouses: Warehouse[];
-  canDelete: boolean;
-  onClose: () => void;
-}) {
-  const [products, setProducts] = useState<Product[]>([]);
-  const [search, setSearch] = useState("");
-  const [showRetired, setShowRetired] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [editProduct, setEditProduct] = useState<Product | null>(null);
-  const [showAdd, setShowAdd] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState<Product | null>(null);
-  const [deleting, setDeleting] = useState(false);
-
-  const qtyByProduct = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const item of items) {
-      if (item.id) map[item.id] = (map[item.id] ?? 0) + (item.quantity ?? 0);
-    }
-    return map;
-  }, [items]);
-
-  const loadProducts = useCallback(async () => {
-    setLoading(true);
-    const snap = await getDocs(collection(db, "companies", companyID, "products"));
-    setProducts(
-      snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<Product, "id">) }))
-        .sort((a, b) => a.name.localeCompare(b.name))
-    );
-    setLoading(false);
-  }, [companyID]);
-
-  useEffect(() => { loadProducts(); }, [loadProducts]);
-
-  async function toggleRetire(product: Product) {
-    if (!product.id) return;
-    const nowRetired = !product.isRetired;
-    await updateDoc(doc(db, "companies", companyID, "products", product.id), { isRetired: nowRetired });
-    setProducts((prev) => prev.map((p) => p.id === product.id ? { ...p, isRetired: nowRetired } : p));
-  }
-
-  async function handleDelete(product: Product) {
-    if (!product.id) return;
-    setDeleting(true);
-    try {
-      const batch = writeBatch(db);
-      for (const wh of warehouses) {
-        if (wh.id) batch.delete(doc(db, "companies", companyID, "warehouses", wh.id, "inventory", product.id));
-      }
-      batch.delete(doc(db, "companies", companyID, "products", product.id));
-      await batch.commit();
-      setProducts((prev) => prev.filter((p) => p.id !== product.id));
-      setConfirmDelete(null);
-    } finally {
-      setDeleting(false);
-    }
-  }
-
-  async function saveProduct(data: Omit<Product, "id">, productId?: string) {
-    const payload = data as Record<string, unknown>;
-    if (productId) {
-      await updateDoc(doc(db, "companies", companyID, "products", productId), payload);
-      const syncData: Record<string, unknown> = { name: data.name };
-      if (data.category !== undefined) syncData.category = data.category;
-      if (data.unit !== undefined) syncData.unit = data.unit;
-      if (data.reorderThreshold !== undefined) syncData.reorderThreshold = data.reorderThreshold;
-      const batch = writeBatch(db);
-      for (const wh of warehouses) {
-        if (wh.id) batch.set(doc(db, "companies", companyID, "warehouses", wh.id, "inventory", productId), syncData, { merge: true });
-      }
-      await batch.commit();
-      setProducts((prev) => prev.map((p) => p.id === productId ? { ...p, ...data } : p));
-      setEditProduct(null);
-    } else {
-      const docRef = await addDoc(collection(db, "companies", companyID, "products"), payload);
-      if (warehouses.length > 0) {
-        const batch = writeBatch(db);
-        const invData = { name: data.name, category: data.category ?? "", unit: data.unit ?? "", reorderThreshold: data.reorderThreshold ?? 0, quantity: 0 };
-        for (const wh of warehouses) {
-          if (wh.id) batch.set(doc(db, "companies", companyID, "warehouses", wh.id, "inventory", docRef.id), invData);
-        }
-        await batch.commit();
-      }
-      setProducts((prev) => [...prev, { id: docRef.id, ...data }].sort((a, b) => a.name.localeCompare(b.name)));
-      setShowAdd(false);
-    }
-  }
-
-  const filtered = useMemo(() => products.filter((p) => {
-    if (!showRetired && p.isRetired) return false;
-    if (search && !p.name.toLowerCase().includes(search.toLowerCase())) return false;
-    return true;
-  }), [products, search, showRetired]);
-
-  return (
-    <>
-      <Sheet title="Manage Products" onClose={onClose} size="xl">
-        <div className="sticky top-0 z-10 -mx-5 sm:-mx-6 px-5 sm:px-6 pb-3 bg-[#1C1C1E] flex flex-col sm:flex-row gap-2 sm:items-center">
-          <input
-            type="search"
-            placeholder="Search products…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="flex-1 min-w-0 bg-[#000000] border border-[#2C2C2E] rounded-lg px-3 py-2.5 sm:py-1.5 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-[#0A84FF]"
-          />
-          <div className="flex gap-2">
-            <button
-              onClick={() => setShowRetired((v) => !v)}
-              className={`flex-1 sm:flex-none px-3 py-2.5 sm:py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-                showRetired ? "bg-gray-500/20 border-gray-500/40 text-gray-300" : "border-[#2C2C2E] text-gray-500 hover:text-gray-300"
-              }`}
-            >
-              {showRetired ? "Hiding Retired" : "Show Retired"}
-            </button>
-            <button
-              onClick={() => setShowAdd(true)}
-              className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3 py-2.5 sm:py-1.5 rounded-lg text-xs font-medium bg-[#0A84FF]/15 text-[#0A84FF] border border-[#0A84FF]/20 hover:bg-[#0A84FF]/25 transition-colors whitespace-nowrap"
-            >
-              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-              </svg>
-              Add Product
-            </button>
-          </div>
-        </div>
-
-        {loading ? (
-          <div className="flex items-center justify-center py-12"><Spinner size={24} /></div>
-        ) : filtered.length === 0 ? (
-          <p className="text-center text-gray-500 py-12 text-sm">No products found</p>
-        ) : (
-          <div className="divide-y divide-[#38383A] -mx-5 sm:-mx-6">
-            {filtered.map((product) => {
-              const totalQty = qtyByProduct[product.id!] ?? 0;
-              return (
-                <div key={product.id} className="px-5 sm:px-6 py-3.5 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <p className="font-medium text-white text-sm break-words">{product.name}</p>
-                      {product.isRetired && (
-                        <span className="text-xs px-1.5 py-0.5 rounded-full bg-gray-500/15 text-gray-400 border border-gray-500/20">Retired</span>
-                      )}
-                    </div>
-                    <p className="text-xs text-gray-500 mt-0.5">
-                      {[product.category, product.unit].filter(Boolean).join(" · ")}
-                      {totalQty > 0 && <span className="text-gray-400 ml-2">{totalQty} in stock</span>}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0 -ml-2 sm:ml-0">
-                    <button
-                      onClick={() => setEditProduct(product)}
-                      className="px-3 py-2 text-xs rounded-lg text-gray-400 hover:text-white hover:bg-white/5 active:bg-white/10 transition-colors"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      onClick={() => toggleRetire(product)}
-                      className={`px-3 py-2 text-xs rounded-lg transition-colors ${
-                        product.isRetired ? "text-green-400 hover:bg-green-400/10" : "text-amber-400 hover:bg-amber-400/10"
-                      }`}
-                    >
-                      {product.isRetired ? "Reactivate" : "Retire"}
-                    </button>
-                    {canDelete && (
-                      <button
-                        onClick={() => setConfirmDelete(product)}
-                        className="px-3 py-2 text-xs rounded-lg text-red-400 hover:bg-red-400/10 transition-colors"
-                      >
-                        Delete
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </Sheet>
-
-      {(showAdd || editProduct) && (
-        <ProductFormModal
-          product={editProduct}
-          onSave={(data) => saveProduct(data, editProduct?.id)}
-          onClose={() => { setShowAdd(false); setEditProduct(null); }}
-        />
-      )}
-
-      {confirmDelete && (
-        <Sheet
-          title={`Delete "${confirmDelete.name}"?`}
-          onClose={() => setConfirmDelete(null)}
-          size="sm"
-          zIndex={60}
-          footer={
-            <SheetActions onCancel={() => setConfirmDelete(null)}>
-              <PrimaryButton tone="red" disabled={deleting} onClick={() => handleDelete(confirmDelete)}>
-                {deleting ? "Deleting…" : "Delete Permanently"}
-              </PrimaryButton>
-            </SheetActions>
-          }
-        >
-          <p className="text-sm text-gray-400">
-            This will permanently remove the product and all its warehouse inventory records. This cannot be undone.
-          </p>
-        </Sheet>
-      )}
-    </>
-  );
-}
-
-function ProductFormModal({
-  product,
-  onSave,
-  onClose,
-}: {
-  product: Product | null;
-  onSave: (data: Omit<Product, "id">) => Promise<void>;
-  onClose: () => void;
-}) {
-  const isEdit = !!product;
-  const [name, setName] = useState(product?.name ?? "");
-  const [category, setCategory] = useState(product?.category ?? "");
-  const [unit, setUnit] = useState(product?.unit ?? "");
-  const [threshold, setThreshold] = useState(product?.reorderThreshold != null ? String(product.reorderThreshold) : "");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  const inputCls = "w-full bg-[#2C2C2E] border border-[#2C2C2E] rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-[#0A84FF]";
-
-  async function handleSave() {
-    if (!name.trim()) { setError("Name is required."); return; }
-    setSaving(true);
-    setError("");
-    try {
-      const data: Omit<Product, "id"> = { name: name.trim() };
-      if (category.trim()) data.category = category.trim();
-      if (unit.trim()) data.unit = unit.trim();
-      const thresh = parseInt(threshold);
-      if (!isNaN(thresh) && thresh >= 0) data.reorderThreshold = thresh;
-      if (isEdit && product?.isRetired !== undefined) data.isRetired = product.isRetired;
-      await onSave(data);
-    } catch {
-      setError("Failed to save.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Sheet
-      title={isEdit ? "Edit Product" : "Add Product"}
-      onClose={onClose}
-      zIndex={60}
-      footer={
-        <SheetActions onCancel={onClose}>
-          <PrimaryButton onClick={handleSave} disabled={!name.trim() || saving}>
-            {saving ? "Saving…" : isEdit ? "Save Changes" : "Add Product"}
-          </PrimaryButton>
-        </SheetActions>
-      }
-    >
-      <div className="space-y-3">
-        <div>
-          <label className="block text-xs text-gray-500 mb-1">Name *</label>
-          <input value={name} onChange={(e) => setName(e.target.value)} className={inputCls} placeholder="e.g. Bifenthrin Spray" />
-        </div>
-        <div>
-          <label className="block text-xs text-gray-500 mb-1">Category</label>
-          <input value={category} onChange={(e) => setCategory(e.target.value)} className={inputCls} placeholder="e.g. Chemical, Equipment" />
-        </div>
-        <div>
-          <label className="block text-xs text-gray-500 mb-1">Unit</label>
-          <input value={unit} onChange={(e) => setUnit(e.target.value)} className={inputCls} placeholder="e.g. oz, gallon, bottle" />
-        </div>
-        <div>
-          <label className="block text-xs text-gray-500 mb-1">Reorder Threshold</label>
-          <input type="number" inputMode="numeric" min="0" value={threshold} onChange={(e) => setThreshold(e.target.value)} className={inputCls} placeholder="e.g. 10" />
-        </div>
-        {error && <p className="text-red-400 text-xs">{error}</p>}
-      </div>
-    </Sheet>
-  );
-}
-
-function WarehousesManagerModal({
-  companyID,
-  onClose,
-}: {
-  companyID: string;
-  onClose: () => void;
-}) {
-  const [warehouseList, setWarehouseList] = useState<Warehouse[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [editWarehouse, setEditWarehouse] = useState<Warehouse | null>(null);
-  const [showForm, setShowForm] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState("");
-  const [whName, setWhName] = useState("");
-  const [whLocation, setWhLocation] = useState("");
-
-  const loadWarehouses = useCallback(async () => {
-    setLoading(true);
-    const snap = await getDocs(collection(db, "companies", companyID, "warehouses"));
-    setWarehouseList(snap.docs.map((d) => ({ id: d.id, name: d.data().name, location: d.data().location ?? "" })).sort((a, b) => a.name.localeCompare(b.name)));
-    setLoading(false);
-  }, [companyID]);
-
-  useEffect(() => { loadWarehouses(); }, [loadWarehouses]);
-
-  function openAdd() { setWhName(""); setWhLocation(""); setEditWarehouse(null); setShowForm(true); setFormError(""); }
-  function openEdit(wh: Warehouse) { setWhName(wh.name); setWhLocation(wh.location ?? ""); setEditWarehouse(wh); setShowForm(true); setFormError(""); }
-
-  async function handleSave() {
-    if (!whName.trim()) { setFormError("Name is required."); return; }
-    setSaving(true);
-    setFormError("");
-    try {
-      const name = whName.trim();
-      const location = whLocation.trim() || undefined;
-      if (editWarehouse?.id) {
-        await updateDoc(doc(db, "companies", companyID, "warehouses", editWarehouse.id), { name, location });
-        setWarehouseList((prev) => prev.map((w) => w.id === editWarehouse.id ? { ...w, name, location } : w));
-      } else {
-        const docRef = await addDoc(collection(db, "companies", companyID, "warehouses"), { name, location });
-        setWarehouseList((prev) => [...prev, { id: docRef.id, name, location }].sort((a, b) => a.name.localeCompare(b.name)));
-      }
-      setShowForm(false);
-    } catch {
-      setFormError("Failed to save.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  const inputCls = "w-full bg-[#2C2C2E] border border-[#2C2C2E] rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-[#0A84FF]";
-
-  return (
-    <>
-      <Sheet
-        title="Manage Warehouses"
-        onClose={onClose}
-        size="lg"
-        footer={
-          <button
-            onClick={openAdd}
-            className="w-full flex items-center justify-center gap-1.5 px-3 py-3 sm:py-2 rounded-xl sm:rounded-lg text-sm font-medium bg-[#0A84FF]/15 text-[#0A84FF] border border-[#0A84FF]/20 hover:bg-[#0A84FF]/25 transition-colors"
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" /></svg>
-            Add Warehouse
-          </button>
-        }
-      >
-        {loading ? (
-          <div className="flex items-center justify-center py-12"><Spinner size={24} /></div>
-        ) : warehouseList.length === 0 ? (
-          <p className="text-center text-gray-500 py-12 text-sm">No warehouses yet</p>
-        ) : (
-          <div className="divide-y divide-[#38383A] -mx-5 sm:-mx-6">
-            {warehouseList.map((wh) => (
-              <div key={wh.id} className="px-5 sm:px-6 py-3.5 flex items-center gap-3">
-                <div className="flex-1 min-w-0">
-                  <p className="font-medium text-white text-sm break-words">{wh.name}</p>
-                  {wh.location && <p className="text-xs text-gray-500 mt-0.5">{wh.location}</p>}
-                </div>
-                <button onClick={() => openEdit(wh)} className="shrink-0 px-3 py-2 text-xs rounded-lg text-gray-400 hover:text-white hover:bg-white/5 active:bg-white/10 transition-colors">Edit</button>
-              </div>
-            ))}
-          </div>
-        )}
-      </Sheet>
-
-      {showForm && (
-        <Sheet
-          title={editWarehouse ? "Edit Warehouse" : "New Warehouse"}
-          onClose={() => setShowForm(false)}
-          zIndex={60}
-          footer={
-            <SheetActions onCancel={() => setShowForm(false)}>
-              <PrimaryButton onClick={handleSave} disabled={!whName.trim() || saving}>
-                {saving ? "Saving…" : editWarehouse ? "Save Changes" : "Add Warehouse"}
-              </PrimaryButton>
-            </SheetActions>
-          }
-        >
-          <div className="space-y-3">
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">Name *</label>
-              <input value={whName} onChange={(e) => setWhName(e.target.value)} className={inputCls} placeholder="e.g. Main Warehouse" />
-            </div>
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">Location</label>
-              <input value={whLocation} onChange={(e) => setWhLocation(e.target.value)} className={inputCls} placeholder="e.g. 123 Main St" />
-            </div>
-            {formError && <p className="text-red-400 text-xs">{formError}</p>}
-          </div>
-        </Sheet>
-      )}
-    </>
   );
 }
 
