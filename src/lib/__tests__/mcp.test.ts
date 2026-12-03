@@ -67,6 +67,12 @@ describe("MCP authentication", () => {
     expect(err.status).toBe(503);
   });
 
+  it("returns 503, not 401, when Google rejects the server's own credentials", async () => {
+    const rejected = Object.assign(new Error("failed to fetch a valid Google OAuth2 access token"), { code: "app/invalid-credential" });
+    const err = await authError(authenticateMcpCaller("Bearer good", deps({ verifyIdToken: () => Promise.reject(rejected) })));
+    expect(err.status).toBe(503);
+  });
+
   it("rejects users with no employee record and deactivated employees with 403", async () => {
     expect((await authError(authenticateMcpCaller("Bearer good", deps({ findEmployee: async () => null })))).status).toBe(403);
     const inactive = deps({ findEmployee: async () => ({ companyID: "co-1", docID: "u1", data: { isActive: false, isAdmin: true } }) });
@@ -131,6 +137,42 @@ describe("findEmployeeForUid", () => {
       "companies/b/Employees/y": { uid: "u1" },
     });
     await expect(findEmployeeForUid(db, "u1")).rejects.toBeInstanceOf(McpAuthError);
+  });
+
+  it("returns 403 for a uid in two companies even when userCompanyIndex names one of them", async () => {
+    const db = fakeDb({
+      "userCompanyIndex/u1": { companyID: "a" },
+      "companies/a/Employees/u1": { uid: "u1", isAdmin: true },
+      "companies/b/Employees/y": { uid: "u1" },
+    });
+    const err = await authError(findEmployeeForUid(db, "u1"));
+    expect(err.status).toBe(403);
+  });
+
+  it("counts a uid-less Employees/{uid} doc in the indexed company toward the multi-company check", async () => {
+    const db = fakeDb({
+      "userCompanyIndex/u1": { companyID: "a" },
+      "companies/a/Employees/u1": { name: "legacy, no uid field" },
+      "companies/b/Employees/y": { uid: "u1" },
+    });
+    expect((await authError(findEmployeeForUid(db, "u1"))).status).toBe(403);
+  });
+
+  it("allows several docs for the uid inside one company and prefers the indexed Employees/{uid}", async () => {
+    const db = fakeDb({
+      "userCompanyIndex/u1": { companyID: "a" },
+      "companies/a/Employees/u1": { uid: "u1", name: "Direct" },
+      "companies/a/Employees/old": { uid: "u1", name: "Old" },
+    });
+    expect(await findEmployeeForUid(db, "u1")).toMatchObject({ companyID: "a", docID: "u1" });
+  });
+
+  it("finds the indexed company's doc by uid field when it is not stored at Employees/{uid}", async () => {
+    const db = fakeDb({
+      "userCompanyIndex/u1": { companyID: "a" },
+      "companies/a/Employees/abc": { uid: "u1" },
+    });
+    expect(await findEmployeeForUid(db, "u1")).toMatchObject({ companyID: "a", docID: "abc" });
   });
 
   it("returns null for someone who is not an employee", async () => {
@@ -224,6 +266,7 @@ describe("POST /api/mcp", () => {
     delete process.env.FIREBASE_PROJECT_ID;
     delete process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
     delete process.env.MCP_API_KEY;
+    for (const adc of ["GOOGLE_APPLICATION_CREDENTIALS", "K_SERVICE", "FUNCTION_TARGET", "GAE_SERVICE"]) delete process.env[adc];
   });
   afterEach(() => {
     process.env = { ...saved };
@@ -247,6 +290,18 @@ describe("POST /api/mcp", () => {
   });
 
   it("fails closed with 503 when Firebase Admin is not configured", async () => {
+    expect((await POST(rpc({ authorization: "Bearer some.token.value" }))).status).toBe(503);
+  });
+
+  it("returns 503 with a project ID but no service-account key, as on Vercel today", async () => {
+    process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID = "invntori-test";
+    const res = await POST(rpc({ authorization: "Bearer some.token.value" }));
+    expect(res.status).toBe(503);
+    expect((await res.json()).error).toMatch(/FIREBASE_SERVICE_ACCOUNT_KEY/);
+  });
+
+  it("returns 503 when FIREBASE_SERVICE_ACCOUNT_KEY is not valid JSON", async () => {
+    process.env.FIREBASE_SERVICE_ACCOUNT_KEY = Buffer.from("not json").toString("base64");
     expect((await POST(rpc({ authorization: "Bearer some.token.value" }))).status).toBe(503);
   });
 });
