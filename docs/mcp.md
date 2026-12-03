@@ -15,6 +15,33 @@ API key and no fixed company.
 4. The browser returns to the bot, which now calls the MCP as that employee.
    It refreshes its access token on its own; the person does not sign in again.
 
+## What `GET /api/mcp` returns
+
+`GET` is not an SSE stream; it never has been. It answers with one of two
+things, chosen by `wantsLandingPage` in `src/lib/mcp/landing.ts`:
+
+- **A web page** (`text/html`) for people and link-preview crawlers: the
+  Inventory connector page with the cube icon, the connector URL, the
+  steps (add a custom connector, press Connect, sign in), and Open Graph and
+  Twitter metadata whose image is `/icon-512.png`.
+- **The JSON discovery document** (`application/json`) for everything else.
+
+`Accept` alone is not enough (preview crawlers and many MCP clients both send
+`*/*`), so the rules, in order, are: `Authorization`, `MCP-Protocol-Version`,
+`MCP-Session-Id`, or an `Accept` containing `text/event-stream` always get JSON;
+an `Accept` containing `text/html`, `Sec-Fetch-Dest: document|iframe`, or a
+known link-preview crawler User-Agent get the page; everything else (`*/*`,
+no `Accept`, `application/json`) gets JSON. Responses carry `Vary`.
+`POST` and OAuth are unaffected.
+
+## Icon
+
+`serverInfo` on `initialize` (and the JSON discovery document) carries
+`title`, `websiteUrl` and `icons` (MCP 2025-11-25 `Implementation`): the app
+icon at `/icon.png` (1024x1024) and the same artwork at `/icon-512.png`, as
+absolute URLs on the request's own origin. `/favicon.ico` is the same cube.
+Whether a client shows `serverInfo.icons` is up to the client.
+
 What the server implements (MCP authorization spec 2025-06-18 / 2025-11-25):
 
 | Piece | Where |
