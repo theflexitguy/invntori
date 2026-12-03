@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useState, useMemo } from "react";
-import { collection, getDocs, orderBy, query, doc, updateDoc, addDoc, serverTimestamp, writeBatch, increment } from "firebase/firestore";
+import { collection, getDocs, orderBy, query, where, doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { canSeeWarehouse } from "@/lib/permissions";
+import { planRequestSubmission } from "@/lib/inventory-logic";
 import { Spinner } from "@/components/ui/Spinner";
 import { Sheet, SheetActions, PrimaryButton } from "@/components/ui/Sheet";
 import { PlusIcon } from "@/components/ui/PageHeader";
@@ -12,7 +14,7 @@ import {
 } from "@/components/ui/ios";
 import { NavBarLeft, NavBarRight } from "@/components/layout/NavBarSlot";
 import { ChevronDownIcon, PersonCircleIcon } from "@/components/layout/nav";
-import type { InventoryRequest, Warehouse, Product } from "@/lib/types";
+import type { InventoryRequest, Warehouse } from "@/lib/types";
 
 const DATE_RANGES = [
   { key: "7", label: "Last 7 Days" },
@@ -32,7 +34,6 @@ export default function RequestsPage() {
   const [tab, setTab] = useState<StatusTab>("Pending");
   const [filterWarehouse, setFilterWarehouse] = useState<string>("all");
   const [loading, setLoading] = useState(true);
-  const [updating, setUpdating] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [showSubmit, setShowSubmit] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(true);
@@ -48,72 +49,55 @@ export default function RequestsPage() {
     if (!user?.companyID) return;
     const cid = user.companyID;
     const [reqSnap, whSnap] = await Promise.all([
-      getDocs(query(collection(db, "companies", cid, "inventoryRequests"), orderBy("timestamp", "desc"))),
+      getDocs(
+        query(collection(db, "companies", cid, "inventoryRequests"), where("submittedByUID", "==", user.uid), orderBy("timestamp", "desc"))
+      ),
       getDocs(collection(db, "companies", cid, "warehouses")),
     ]);
     setRequests(reqSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<InventoryRequest, "id">) })));
-    setWarehouses(whSnap.docs.map((d) => ({ id: d.id, name: d.data().name })));
+    setWarehouses(
+      whSnap.docs
+        .filter((d) => canSeeWarehouse(user, { officeID: d.data().officeID }))
+        .map((d) => ({ id: d.id, name: d.data().name }))
+        .sort((a, b) => String(a.name).localeCompare(String(b.name)))
+    );
     setLoading(false);
   }
 
-  async function markComplete(request: InventoryRequest) {
-    if (!user?.companyID || !request.id) return;
-    const cid = user.companyID;
-    setUpdating(request.id);
-    try {
-      const batch = writeBatch(db);
-
-      batch.update(doc(db, "companies", cid, "inventoryRequests", request.id), {
-        status: "Completed",
-        completedAt: serverTimestamp(),
-        completedBy: user.uid,
-        completedByName: user.displayName ?? user.email ?? "",
-      });
-
-      // Only deduct if inventory was not already deducted at submission time (iOS pre-deducts)
-      if (request.inventoryPreDeducted === false) {
-        for (const item of request.items ?? []) {
-          const whID = item.warehouseID ?? request.warehouseID;
-          const prodID = item.productID;
-          if (!whID || !prodID || !item.quantity) continue;
-          batch.update(
-            doc(db, "companies", cid, "warehouses", whID, "inventory", prodID),
-            { quantity: increment(-item.quantity) }
-          );
-        }
-      }
-
-      await batch.commit();
-      setRequests((prev) => prev.map((r) => r.id === request.id ? { ...r, status: "Completed" as const } : r));
-    } finally {
-      setUpdating(null);
-    }
-  }
-
-  async function submitRequest(warehouseID: string, items: { productID: string; productName: string; quantity: number; unit: string }[], notes: string) {
+  /** iOS SubmitInventoryRequestView: clamp to stock and deduct it when the request is made. */
+  async function submitRequest(warehouseID: string, wanted: LineItem[], notes: string) {
     if (!user?.companyID) return;
     const cid = user.companyID;
-    const docRef = await addDoc(collection(db, "companies", cid, "inventoryRequests"), {
-      submittedBy: user.displayName ?? user.email ?? "",
-      submittedByUID: user.uid,
-      status: "Pending",
-      timestamp: serverTimestamp(),
-      warehouseID,
-      companyID: cid,
-      items: items.map((i) => ({ productID: i.productID, productName: i.productName, quantity: i.quantity, unit: i.unit, warehouseID })),
-      inventoryPreDeducted: false,
-      ...(notes.trim() ? { notes: notes.trim() } : {}),
+    const requestRef = doc(collection(db, "companies", cid, "inventoryRequests"));
+    const submittedBy = user.name || user.displayName || user.email || "";
+    const items = await runTransaction(db, async (tx) => {
+      const available: Record<string, number> = {};
+      for (const w of wanted) {
+        const snap = await tx.get(doc(db, "companies", cid, "warehouses", warehouseID, "inventory", w.productID));
+        available[w.productID] = snap.exists() ? Math.trunc(Number(snap.data().quantity ?? 0)) : 0;
+      }
+      const plan = planRequestSubmission(warehouseID, wanted, available);
+      if (plan.items.length === 0) throw new Error("None of those items are in stock any more.");
+      tx.set(requestRef, {
+        submittedBy,
+        submittedByUID: user.uid,
+        companyID: cid,
+        warehouseID,
+        items: plan.items,
+        timestamp: serverTimestamp(),
+        status: "Pending",
+        inventoryPreDeducted: true,
+        ...(notes.trim() ? { notes: notes.trim() } : {}),
+      });
+      for (const q of plan.newQuantities) {
+        tx.update(doc(db, "companies", cid, "warehouses", warehouseID, "inventory", q.productID), { quantity: q.quantity });
+      }
+      return plan.items;
     });
-    const newReq: InventoryRequest = {
-      id: docRef.id,
-      submittedBy: user.displayName ?? user.email ?? "",
-      submittedByUID: user.uid,
-      status: "Pending",
-      warehouseID,
-      items: items.map((i) => ({ productID: i.productID, productName: i.productName, quantity: i.quantity, unit: i.unit, warehouseID })),
-      inventoryPreDeducted: false,
-    };
-    setRequests((prev) => [newReq, ...prev]);
+    setRequests((prev) => [
+      { id: requestRef.id, submittedBy, submittedByUID: user.uid, status: "Pending", warehouseID, items, inventoryPreDeducted: true },
+      ...prev,
+    ]);
     setShowSubmit(false);
   }
 
@@ -121,13 +105,12 @@ export default function RequestsPage() {
   const productNames = useMemo(() => {
     const set = new Set<string>();
     for (const r of requests) {
-      if (!user?.isAdmin && r.submittedByUID !== user?.uid) continue;
       for (const item of r.items ?? []) {
         if (item.productName) set.add(item.productName);
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [requests, user]);
+  }, [requests]);
 
   const filtered = useMemo(() => {
     const cutoff =
@@ -136,7 +119,6 @@ export default function RequestsPage() {
     return requests.filter((r) => {
       if (tab !== "All" && r.status !== tab) return false;
       if (filterWarehouse !== "all" && r.warehouseID !== filterWarehouse) return false;
-      if (!user?.isAdmin && r.submittedByUID !== user?.uid) return false;
       if (filterProduct !== "all" && !r.items?.some((i) => i.productName === filterProduct)) {
         return false;
       }
@@ -146,15 +128,14 @@ export default function RequestsPage() {
       }
       return true;
     });
-  }, [requests, tab, filterWarehouse, filterProduct, dateRange, user]);
+  }, [requests, tab, filterWarehouse, filterProduct, dateRange]);
 
   const counts = useMemo(() => {
-    const base = user?.isAdmin ? requests : requests.filter((r) => r.submittedByUID === user?.uid);
     return STATUS_TABS.reduce((acc, t) => {
-      acc[t] = t === "All" ? base.length : base.filter((r) => r.status === t).length;
+      acc[t] = t === "All" ? requests.length : requests.filter((r) => r.status === t).length;
       return acc;
     }, {} as Record<string, number>);
-  }, [requests, user]);
+  }, [requests]);
 
   if (loading) {
     return <div className="flex items-center justify-center h-64"><Spinner size={32} /></div>;
@@ -178,7 +159,7 @@ export default function RequestsPage() {
       </NavBarRight>
 
       <LargeTitle
-        title={user?.isAdmin ? "Request Queue" : "My Requests"}
+        title="My Requests"
         subtitle={`${filtered.length} of ${counts.All} requests`}
       />
 
@@ -302,15 +283,6 @@ export default function RequestsPage() {
                         Completed by {r.completedByName ?? r.completedBy} {r.completedAt ? `· ${formatDate(r.completedAt)}` : ""}
                       </p>
                     )}
-                    {user?.isAdmin && r.status === "Pending" && (
-                      <button
-                        onClick={() => markComplete(r)}
-                        disabled={updating === r.id}
-                        className="w-full sm:w-auto px-4 py-3 sm:py-2 rounded-xl sm:rounded-lg text-sm font-medium bg-green-500/15 text-green-400 border border-green-500/20 hover:bg-green-500/25 transition-colors disabled:opacity-50"
-                      >
-                        {updating === r.id ? "Marking…" : "Mark as Completed"}
-                      </button>
-                    )}
                   </div>
                 )}
               </div>
@@ -367,6 +339,7 @@ function formatDate(ts: { toDate?: () => Date; seconds?: number } | null | undef
 // ─── Submit Request Modal ────────────────────────────────────────────────────
 
 interface LineItem { productID: string; productName: string; quantity: number; unit: string; }
+interface StockItem { id: string; name: string; unit: string; available: number; }
 
 function SubmitRequestModal({ warehouses, companyID, onSave, onClose }: {
   warehouses: Warehouse[];
@@ -375,24 +348,36 @@ function SubmitRequestModal({ warehouses, companyID, onSave, onClose }: {
   onClose: () => void;
 }) {
   const [warehouseID, setWarehouseID] = useState(warehouses[0]?.id ?? "");
-  const [products, setProducts] = useState<Product[]>([]);
+  const [products, setProducts] = useState<StockItem[]>([]);
   const [loadingProducts, setLoadingProducts] = useState(true);
+  const [error, setError] = useState("");
   const [items, setItems] = useState<LineItem[]>([{ productID: "", productName: "", quantity: 1, unit: "" }]);
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!companyID) return;
-    getDocs(collection(db, "companies", companyID, "products")).then((snap) => {
+    if (!companyID || !warehouseID) return;
+    setLoadingProducts(true);
+    Promise.all([
+      getDocs(collection(db, "companies", companyID, "warehouses", warehouseID, "inventory")),
+      getDocs(query(collection(db, "companies", companyID, "products"), where("isRetired", "==", true))),
+    ]).then(([inv, retired]) => {
+      const retiredIDs = new Set(retired.docs.map((d) => d.id));
       setProducts(
-        snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<Product, "id">) }))
-          .filter((p) => !p.isRetired)
+        inv.docs
+          .filter((d) => !retiredIDs.has(d.id))
+          .map((d) => ({
+            id: d.id,
+            name: String(d.data().name ?? d.id),
+            unit: String(d.data().unit ?? ""),
+            available: Math.max(0, Math.trunc(Number(d.data().quantity ?? 0))),
+          }))
           .sort((a, b) => a.name.localeCompare(b.name)),
       );
+      setItems([{ productID: "", productName: "", quantity: 1, unit: "" }]);
       setLoadingProducts(false);
     });
-  }, [companyID]);
+  }, [companyID, warehouseID]);
 
   function selectProduct(index: number, productID: string) {
     const product = products.find((p) => p.id === productID);
@@ -411,12 +396,18 @@ function SubmitRequestModal({ warehouses, companyID, onSave, onClose }: {
     setItems((prev) => prev.map((item, i) => i === index ? { ...item, [field]: value } : item));
   }
 
-  const validItems = items.filter((i) => i.productName.trim() && i.quantity > 0);
+  const availableFor = (productID: string) => products.find((p) => p.id === productID)?.available ?? 0;
+  const validItems = items
+    .filter((i) => i.productID && i.quantity > 0)
+    .map((i) => ({ ...i, quantity: Math.min(i.quantity, availableFor(i.productID)) }))
+    .filter((i) => i.quantity > 0);
   const canSubmit = warehouseID && validItems.length > 0 && !saving;
 
   async function handleSubmit() {
     setSaving(true);
+    setError("");
     try { await onSave(warehouseID, validItems, notes); }
+    catch (err) { setError(err instanceof Error ? err.message : "Failed to submit the request."); }
     finally { setSaving(false); }
   }
 
@@ -467,7 +458,11 @@ function SubmitRequestModal({ warehouses, companyID, onSave, onClose }: {
                         className={`${inputCls} appearance-none mb-1`}
                       >
                         <option value="">Select product…</option>
-                        {products.map((p) => <option key={p.id} value={p.id}>{p.name}{p.unit ? ` (${p.unit})` : ""}</option>)}
+                        {products.map((p) => (
+                          <option key={p.id} value={p.id} disabled={p.available === 0}>
+                            {p.name} — {p.available} {p.unit} available
+                          </option>
+                        ))}
                       </select>
                     </div>
                     <div className="w-20 sm:w-24 shrink-0">
@@ -475,8 +470,15 @@ function SubmitRequestModal({ warehouses, companyID, onSave, onClose }: {
                         type="number"
                         inputMode="numeric"
                         min="1"
+                        max={item.productID ? availableFor(item.productID) : undefined}
                         value={item.quantity}
-                        onChange={(e) => updateItem(index, "quantity", Math.max(1, parseInt(e.target.value) || 1))}
+                        onChange={(e) =>
+                          updateItem(
+                            index,
+                            "quantity",
+                            Math.max(1, Math.min(parseInt(e.target.value) || 1, item.productID ? availableFor(item.productID) || 1 : Infinity))
+                          )
+                        }
                         className={inputCls}
                         placeholder="Qty"
                       />
@@ -497,6 +499,8 @@ function SubmitRequestModal({ warehouses, companyID, onSave, onClose }: {
             <label className="block text-xs text-gray-500 mb-1">Notes (optional)</label>
             <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Any additional notes…" className={`${inputCls} resize-none h-20`} />
           </div>
+          <p className="text-xs text-gray-500">Requested stock is taken out of the warehouse as soon as you submit.</p>
+          {error && <p className="text-xs text-red-400">{error}</p>}
       </div>
     </Sheet>
   );

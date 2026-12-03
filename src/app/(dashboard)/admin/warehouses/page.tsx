@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback } from "react";
 import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, writeBatch } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { FormSheet } from "@/components/ui/FormSheet";
 import {
@@ -134,7 +135,7 @@ export default function WarehousesPage() {
 
   return (
     <div className="px-4 sm:px-6 xl:px-8 pt-1 pb-6 w-full">
-      {user?.isAdmin && (
+      {can(user, "warehouses.create") && (
         <NavBarRight>
           <NavCircleButton label="Add warehouse" onClick={openAdd}>
             <PlusIcon className="w-[17px] h-[17px]" />
@@ -156,7 +157,7 @@ export default function WarehousesPage() {
           {warehouses.map((wh, i) => (
             <button
               key={wh.id}
-              onClick={() => user?.isAdmin && openEdit(wh)}
+              onClick={() => can(user, "warehouses.manage") && openEdit(wh)}
               className="w-full flex items-stretch pl-4 text-left active:bg-white/[0.06] transition-colors"
             >
               <span className="flex items-center pr-3 shrink-0">
@@ -184,7 +185,7 @@ export default function WarehousesPage() {
                     {officeName(wh.officeID) ?? "Unassigned"}
                   </span>
                 </span>
-                {user?.isAdmin && (
+                {can(user, "warehouses.manage") && (
                   <ChevronRightIcon className="w-[14px] h-[14px] text-[rgba(235,235,245,0.3)] shrink-0" />
                 )}
               </span>

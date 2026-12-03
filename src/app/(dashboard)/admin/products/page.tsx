@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useState, useMemo, useCallback } from "react";
-import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, writeBatch } from "firebase/firestore";
+import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, writeBatch, deleteField, Timestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { LargeTitle, Switch, Pill, NavCircleButton } from "@/components/ui/ios";
 import { NavBarRight } from "@/components/layout/NavBarSlot";
@@ -28,7 +29,7 @@ export default function ProductsPage() {
   const [categories, setCategories] = useState<string[]>([]);
   const [stockByProduct, setStockByProduct] = useState<Record<string, { warehouse: string; qty: number }[]>>({});
 
-  const canDelete = !!(user?.isAdmin || user?.managePermissions?.includes("deleteProducts"));
+  const canDelete = can(user, "products.delete");
 
   const load = useCallback(async () => {
     if (!user?.companyID) return;
@@ -89,8 +90,11 @@ export default function ProductsPage() {
   async function saveProduct(data: Omit<Product, "id">, productId?: string) {
     if (!user?.companyID) return;
     const cid = user.companyID;
-    const payload = data as Record<string, unknown>;
+    const payload: Record<string, unknown> = { ...data };
     if (productId) {
+      if (data.fieldroutesChemicalID === null) payload.fieldroutesChemicalID = deleteField();
+      const previous = products.find((p) => p.id === productId);
+      if (data.isRetired !== previous?.isRetired) payload.retiredAt = data.isRetired ? Timestamp.now() : deleteField();
       await updateDoc(doc(db, "companies", cid, "products", productId), payload);
       const syncData: Record<string, unknown> = { name: data.name };
       if (data.category !== undefined) syncData.category = data.category;
@@ -106,6 +110,7 @@ export default function ProductsPage() {
       setProducts((prev) => prev.map((p) => p.id === productId ? { ...p, ...data } : p));
       setEditProduct(null);
     } else {
+      if (payload.fieldroutesChemicalID === null) delete payload.fieldroutesChemicalID;
       const docRef = await addDoc(collection(db, "companies", cid, "products"), payload);
       if (warehouses.length > 0) {
         const batch = writeBatch(db);
@@ -133,7 +138,7 @@ export default function ProductsPage() {
 
   return (
     <div className="px-4 sm:px-6 xl:px-8 pt-1 pb-6 w-full">
-      {user?.isAdmin && (
+      {can(user, "products.manage") && (
         <NavBarRight>
           <NavCircleButton label="Add product" onClick={() => setShowAdd(true)}>
             <PlusIcon className="w-[17px] h-[17px]" />
@@ -176,7 +181,7 @@ export default function ProductsPage() {
           {filtered.map((p, i) => (
             <div key={p.id}>
               <button
-                onClick={() => user?.isAdmin && setEditProduct(p)}
+                onClick={() => can(user, "products.manage") && setEditProduct(p)}
                 className={`w-full text-left bg-[#1C1C1E] rounded-[12px] px-4 py-3.5 active:bg-[#2C2C2E] transition-colors ${
                   p.isRetired ? "opacity-60" : ""
                 }`}
@@ -213,6 +218,7 @@ export default function ProductsPage() {
           categories={categories}
           stock={stockByProduct[editProduct?.id ?? ""] ?? []}
           canDelete={canDelete && !!editProduct}
+          canLinkChemical={can(user, "products.linkFieldRoutesChemical")}
           deleting={deleting}
           onDelete={() => editProduct && handleDelete(editProduct)}
           onSave={(data) => saveProduct(data, editProduct?.id)}

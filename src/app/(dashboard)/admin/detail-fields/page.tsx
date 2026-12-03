@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, writeBatch } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import Link from "next/link";
 import type { DetailField } from "@/lib/types";
@@ -140,7 +141,7 @@ export default function DetailFieldsPage() {
           <h1 className="ios-large-title text-white">Detail Fields</h1>
           <p className="text-[rgba(235,235,245,0.6)] mt-1 text-[15px]">{fields.length} fields · Custom fields shown on inventory items</p>
         </div>
-        {user?.isAdmin && (
+        {can(user, "detailFields.manage") && (
           <button onClick={openAdd} className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 rounded-xl sm:rounded-lg text-sm font-medium bg-[#0A84FF]/15 text-[#0A84FF] border border-[#0A84FF]/20 hover:bg-[#0A84FF]/25 transition-colors whitespace-nowrap">
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" /></svg>
             Add Field
@@ -163,7 +164,7 @@ export default function DetailFieldsPage() {
                   </div>
                   <p className="text-sm font-medium text-white">{field.name}</p>
                 </div>
-                {user?.isAdmin && (
+                {can(user, "detailFields.manage") && (
                   <div className="flex items-center gap-1">
                     <button onClick={() => openEdit(field)} className="px-3 py-2 text-xs rounded-lg text-gray-400 hover:text-white hover:bg-white/5 active:bg-white/10 transition-colors">Edit</button>
                     <button onClick={() => setConfirmDelete(field)} className="px-3 py-2 text-xs rounded-lg text-red-400 hover:bg-red-400/10 active:bg-red-400/20 transition-colors">Delete</button>

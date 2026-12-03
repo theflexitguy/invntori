@@ -31,8 +31,8 @@ export interface Product {
   reorderThreshold?: number;
   unitCost?: number;
   isRetired?: boolean;
-  /** Links the product to a FieldRoutes chemical for inventory auditing. */
-  fieldroutesChemicalID?: number;
+  /** Links the product to a FieldRoutes chemical for inventory auditing; null clears it on save. */
+  fieldroutesChemicalID?: number | null;
   mixRate?: string;
   applicationAreas?: string[];
   targetPests?: string[];
