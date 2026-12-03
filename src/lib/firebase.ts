@@ -1,5 +1,13 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { getAuth, createUserWithEmailAndPassword, sendPasswordResetEmail, signOut } from "firebase/auth";
+import {
+  getAuth,
+  initializeAuth,
+  inMemoryPersistence,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  signOut,
+  type Auth,
+} from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
 import { getFunctions } from "firebase/functions";
 
@@ -32,6 +40,18 @@ export async function createEmployeeAuthUser(email: string, password: string): P
   const cred = await createUserWithEmailAndPassword(creatorAuth, email, password);
   await signOut(creatorAuth);
   return cred.user.uid;
+}
+
+const CONNECT_APP = "mcp-connect";
+
+/**
+ * Sign-in for the bot Connect page. It lives on its own app instance and only
+ * in memory, so connecting a bot never signs this browser in or out of the app.
+ */
+export function connectAuth(): Auth {
+  const existing = getApps().find((a) => a.name === CONNECT_APP);
+  if (existing) return getAuth(existing);
+  return initializeAuth(initializeApp(firebaseConfig, CONNECT_APP), { persistence: inMemoryPersistence });
 }
 
 /** Emails the employee a link to choose their own password. */

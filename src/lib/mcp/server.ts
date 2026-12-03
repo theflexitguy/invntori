@@ -82,13 +82,18 @@ export async function handleRpc(msg: RpcRequest, ctx: ToolContext): Promise<RpcR
  * Calls an HTTPS callable Cloud Function with the caller's own ID token, so
  * the function sees the same user (and applies its own checks).
  */
-export function callableInvoker(projectId: string | undefined, idToken: string, fetchImpl: typeof fetch = fetch) {
+export function callableInvoker(
+  projectId: string | undefined,
+  idToken: string | (() => Promise<string>),
+  fetchImpl: typeof fetch = fetch
+) {
   return async (name: string, data: Record<string, unknown>) => {
     if (!projectId) throw new ToolError("Cloud Functions are not configured on this server.");
     const region = process.env.FIREBASE_FUNCTIONS_REGION ?? "us-central1";
+    const token = typeof idToken === "string" ? idToken : await idToken();
     const res = await fetchImpl(`https://${region}-${projectId}.cloudfunctions.net/${name}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({ data }),
     });
     const body = (await res.json().catch(() => ({}))) as { result?: unknown; error?: { message?: string } };
