@@ -1,13 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { assetTools } from "@/lib/mcp/tools/assets";
 import { inventoryTools } from "@/lib/mcp/tools/inventory";
 import { orderTools } from "@/lib/mcp/tools/orders";
+import { peopleTools } from "@/lib/mcp/tools/people";
 import { ToolError, type McpTool, type ToolContext } from "@/lib/mcp/types";
 import { FakeFirestore } from "@/lib/__tests__/helpers/fake-firestore";
 
 const CO = "companies/co";
 
-function setup(seed: Record<string, Record<string, unknown>>) {
+function setup(seed: Record<string, Record<string, unknown>>, over: { caller?: Partial<ToolContext["caller"]>; auth?: ToolContext["auth"] } = {}) {
   const fake = new FakeFirestore(seed);
   const db = fake.asFirestore();
   const ctx: ToolContext = {
@@ -15,9 +16,10 @@ function setup(seed: Record<string, Record<string, unknown>>) {
     caller: {
       uid: "u1", isAdmin: true, isManager: false, managePermissions: [],
       companyID: "co", employeeDocID: "u1", name: "Ada", email: "a@x.com", idToken: "t",
+      ...over.caller,
     },
     company: db.collection("companies").doc("co"),
-    auth: () => { throw new Error("unused"); },
+    auth: over.auth ?? (() => { throw new Error("unused"); }),
     callFunction: async () => ({}),
   };
   const run = (tools: McpTool[], name: string, args: Record<string, unknown>) => {
@@ -140,5 +142,87 @@ describe("cancel_purchase_order", () => {
     await run(orderTools, "cancel_purchase_order", { purchaseOrderID: "po1", reason: "wrong vendor" });
     expect(fake.read(`${CO}/purchaseOrders/po1`)).toMatchObject({ status: "Cancelled", cancelledReason: "wrong vendor" });
     expect(fake.paths(`${CO}/purchaseOrders/po1/receipts`)).toHaveLength(1);
+  });
+});
+
+describe("create_employee", () => {
+  const fakeAuth = () => {
+    const users = new Set<string>();
+    const api = {
+      createUser: vi.fn(async () => (users.add("new-uid"), { uid: "new-uid" })),
+      deleteUser: vi.fn(async (uid: string) => void users.delete(uid)),
+    };
+    return { users, api, auth: (() => api) as unknown as ToolContext["auth"] };
+  };
+
+  it("deletes the new sign-in account when the employee records fail to save", async () => {
+    const { users, api, auth } = fakeAuth();
+    const { fake, run } = setup({}, { auth });
+    fake.failNextBatch = new Error("permission-denied");
+    await expect(run(peopleTools, "create_employee", { name: "Bo", email: "bo@x.com", password: "secret1" })).rejects.toThrow(
+      /permission-denied.*sign-in account was removed/
+    );
+    expect(api.deleteUser).toHaveBeenCalledWith("new-uid");
+    expect(users.size).toBe(0);
+    expect(fake.paths(`${CO}/Employees`)).toEqual([]);
+    expect(fake.paths("userCompanyIndex")).toEqual([]);
+  });
+
+  it("writes the employee and index together on success", async () => {
+    const { api, auth } = fakeAuth();
+    const { fake, run } = setup({}, { auth });
+    await run(peopleTools, "create_employee", { name: "Bo", email: "bo@x.com", password: "secret1" });
+    expect(api.deleteUser).not.toHaveBeenCalled();
+    expect(fake.read(`${CO}/Employees/new-uid`)).toMatchObject({ uid: "new-uid", companyID: "co", name: "Bo" });
+    expect(fake.read("userCompanyIndex/new-uid")).toMatchObject({ companyID: "co" });
+  });
+});
+
+describe("update_employee self-escalation", () => {
+  const hr = { uid: "m1", employeeDocID: "m1", isAdmin: false, isManager: true, managePermissions: ["manageEmployees"] };
+  const seed = {
+    [`${CO}/Employees/m1`]: { uid: "m1", name: "Mo", email: "mo@x.com", isManager: true, managePermissions: ["manageEmployees"] },
+    [`${CO}/Employees/e2`]: { uid: "e2", name: "Eve", email: "eve@x.com", isManager: true, managePermissions: [] },
+  };
+
+  it("refuses a manager granting themselves permissions and writes nothing", async () => {
+    const { fake, run } = setup(seed, { caller: hr });
+    await expect(
+      run(peopleTools, "update_employee", { employeeID: "m1", managePermissions: ["manageEmployees", "deleteEmployees", "viewDashboard"] })
+    ).rejects.toThrow(/your own permissions/);
+    expect(fake.read(`${CO}/Employees/m1`)?.managePermissions).toEqual(["manageEmployees"]);
+  });
+
+  it("refuses a manager changing their own Manager flag", async () => {
+    const { run } = setup(seed, { caller: hr });
+    await expect(run(peopleTools, "update_employee", { employeeID: "m1", isManager: false })).rejects.toThrow(/Manager role/);
+  });
+
+  it("catches the caller's own record stored under a different doc ID", async () => {
+    const { run } = setup(
+      { [`${CO}/Employees/legacy`]: { uid: "m1", name: "Mo", isManager: true, managePermissions: ["manageEmployees"] } },
+      { caller: { ...hr, employeeDocID: "legacy" } }
+    );
+    await expect(run(peopleTools, "update_employee", { employeeID: "legacy", managePermissions: ["manageEmployees", "manageFleet"] })).rejects.toThrow(
+      /your own permissions/
+    );
+  });
+
+  it("lets a manager edit their own name without touching their permissions", async () => {
+    const { fake, run } = setup(seed, { caller: hr });
+    await run(peopleTools, "update_employee", { employeeID: "m1", name: "Morgan" });
+    expect(fake.read(`${CO}/Employees/m1`)).toMatchObject({ name: "Morgan", isManager: true, managePermissions: ["manageEmployees"] });
+  });
+
+  it("still lets a manager edit someone else's permissions", async () => {
+    const { fake, run } = setup(seed, { caller: hr });
+    await run(peopleTools, "update_employee", { employeeID: "e2", managePermissions: ["manageEmployees"] });
+    expect(fake.read(`${CO}/Employees/e2`)?.managePermissions).toEqual(["manageEmployees"]);
+  });
+
+  it("lets an admin change a manager's permissions", async () => {
+    const { fake, run } = setup(seed);
+    await run(peopleTools, "update_employee", { employeeID: "m1", managePermissions: ["manageEmployees", "deleteEmployees"] });
+    expect(fake.read(`${CO}/Employees/m1`)?.managePermissions).toEqual(["manageEmployees", "deleteEmployees"]);
   });
 });

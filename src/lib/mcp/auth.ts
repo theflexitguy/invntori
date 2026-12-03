@@ -1,5 +1,5 @@
 import type { Firestore } from "firebase-admin/firestore";
-import { AdminNotConfiguredError, getAdminAuth, getAdminDb } from "@/lib/firebase-admin";
+import { AdminNotConfiguredError, getAdminAuth, getAdminDb, isAdminCredentialError } from "@/lib/firebase-admin";
 import { parseManagePermissions, type PermissionSubject } from "@/lib/permissions";
 
 export interface McpCaller extends PermissionSubject {
@@ -55,6 +55,7 @@ export async function authenticateMcpCaller(authorization: string | null, deps: 
     decoded = await deps.verifyIdToken(token);
   } catch (err) {
     if (err instanceof AdminNotConfiguredError) throw new McpAuthError(503, err.message);
+    if (isAdminCredentialError(err)) throw new McpAuthError(503, "Firebase Admin credentials on this server were rejected.");
     throw new McpAuthError(401, "Invalid, expired or revoked Firebase ID token.");
   }
 
@@ -96,33 +97,39 @@ export function activeCallerFromEmployee(uid: string, fallbackEmail: string | un
 const EMPLOYEE_PATH = /^companies\/([^/]+)\/Employees\/([^/]+)$/;
 
 /**
- * LoginView's lookup order: userCompanyIndex/{uid}, then a collection-group
- * query on Employees.uid. The index is client-writable, so a hit only counts
- * if the employee document in that company belongs to this uid.
+ * LoginView's lookup order: userCompanyIndex/{uid}, then Employees.uid across
+ * every company. The index is client-writable, so a hit only counts if the
+ * employee document in that company belongs to this uid. The collection-group
+ * query always runs: a uid with Employees documents in more than one company
+ * gets 403 even when the index names one of them.
  */
 export async function findEmployeeForUid(db: Firestore, uid: string): Promise<EmployeeRecord | null> {
   const belongs = (docID: string, data: Record<string, unknown>) => (data.uid ?? docID) === uid;
 
-  const index = await db.collection("userCompanyIndex").doc(uid).get();
-  const indexed = index.data()?.companyID;
-  if (typeof indexed === "string" && indexed) {
-    const employees = db.collection("companies").doc(indexed).collection("Employees");
-    const direct = await employees.doc(uid).get();
-    if (direct.exists && belongs(direct.id, direct.data() ?? {})) {
-      return { companyID: indexed, docID: direct.id, data: direct.data() ?? {} };
-    }
-    const byField = await employees.where("uid", "==", uid).limit(1).get();
-    if (!byField.empty) return { companyID: indexed, docID: byField.docs[0].id, data: byField.docs[0].data() };
-  }
-
-  const group = await db.collectionGroup("Employees").where("uid", "==", uid).get();
-  const matches = group.docs.flatMap((d) => {
+  const [index, group] = await Promise.all([
+    db.collection("userCompanyIndex").doc(uid).get(),
+    db.collectionGroup("Employees").where("uid", "==", uid).get(),
+  ]);
+  const matches: EmployeeRecord[] = group.docs.flatMap((d) => {
     const m = EMPLOYEE_PATH.exec(d.ref.path);
     return m ? [{ companyID: m[1], docID: d.id, data: d.data() }] : [];
   });
+
+  let indexed: EmployeeRecord | null = null;
+  const indexedCompany = index.data()?.companyID;
+  if (typeof indexedCompany === "string" && indexedCompany) {
+    const direct = await db.collection("companies").doc(indexedCompany).collection("Employees").doc(uid).get();
+    if (direct.exists && belongs(direct.id, direct.data() ?? {})) {
+      indexed = { companyID: indexedCompany, docID: direct.id, data: direct.data() ?? {} };
+    } else {
+      indexed = matches.find((m) => m.companyID === indexedCompany) ?? null;
+    }
+  }
+
   const companies = new Set(matches.map((m) => m.companyID));
+  if (indexed) companies.add(indexed.companyID);
   if (companies.size > 1) throw new McpAuthError(403, "This account is linked to more than one company.");
-  return matches[0] ?? null;
+  return indexed ?? matches[0] ?? null;
 }
 
 export function adminAuthDeps(): McpAuthDeps {

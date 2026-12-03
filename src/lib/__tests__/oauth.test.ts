@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Firestore } from "firebase-admin/firestore";
 import { NextRequest } from "next/server";
+import { AdminNotConfiguredError } from "@/lib/firebase-admin";
 import { authenticateMcpCaller, McpAuthError, type EmployeeRecord, type McpCaller } from "@/lib/mcp/auth";
 import { callableInvoker, callTool, handleRpc, toolsFor } from "@/lib/mcp/server";
 import type { ToolContext } from "@/lib/mcp/types";
@@ -359,6 +360,25 @@ describe("sign in and approve", () => {
       expect(await oauthError(connectDecision(action, params, off, ORIGIN, h.deps))).toMatchObject({ status: 403, code: "account_deactivated" });
     }
     expect(await oauthError(connectDecision("session", params, h.signIn("u-stranger"), ORIGIN, h.deps))).toMatchObject({ status: 403, code: "not_an_employee" });
+    expect(h.fs.paths(`${OAUTH_COLLECTIONS.codes}/`)).toEqual([]);
+  });
+
+  it("answers 503 server_not_configured, not a bad sign-in, when the server's Firebase credentials fail", async () => {
+    const h = harness();
+    const client = await registerPublicClient(h);
+    const params = authorizeParams(client.client_id, pkce().challenge);
+    for (const failure of [new AdminNotConfiguredError(), Object.assign(new Error("bad key"), { code: "app/invalid-credential" })]) {
+      const deps = { ...h.deps, verifyIdToken: () => Promise.reject(failure) };
+      expect(await oauthError(connectDecision("session", params, "any", ORIGIN, deps))).toMatchObject({ status: 503, code: "server_not_configured" });
+    }
+  });
+
+  it("refuses a uid the shared employee lookup rejects as linked to two companies", async () => {
+    const h = harness();
+    const deps = { ...h.deps, findEmployee: () => Promise.reject(new McpAuthError(403, "This account is linked to more than one company.")) };
+    const client = await registerPublicClient(h);
+    const params = authorizeParams(client.client_id, pkce().challenge);
+    expect(await oauthError(connectDecision("allow", params, h.signIn("u-two"), ORIGIN, deps))).toMatchObject({ status: 403 });
     expect(h.fs.paths(`${OAUTH_COLLECTIONS.codes}/`)).toEqual([]);
   });
 

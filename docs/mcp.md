@@ -68,8 +68,10 @@ key disconnects every bot; people connect again the same way.
 3. The caller's employee record is looked up by uid: first in the company
    named by `userCompanyIndex/{uid}`, otherwise with a collection-group query
    on `Employees.uid`. The index entry is only a hint; the company is the one
-   whose `Employees` document actually belongs to that uid. No record, an
-   inactive record, or records in more than one company get `403`.
+   whose `Employees` document actually belongs to that uid. The
+   collection-group query runs on every call, so records in more than one
+   company get `403` even when the index names one of them. No record or an
+   inactive record also gets `403`.
 4. `isAdmin`, `isManager` and `managePermissions` come from that record, read
    the same way iOS reads them, and feed `can()` in `src/lib/permissions.ts`.
    `tools/list` only returns tools the caller can use; `tools/call` checks
@@ -81,12 +83,17 @@ key disconnects every bot; people connect again the same way.
 6. FieldRoutes backfill and reference sync call the existing Cloud Functions
    with the caller's own ID token, so those functions apply their own checks.
 
-If the Admin SDK has no project configured, any call that presents a token
-gets `503`. The endpoint never falls back to an open mode.
+If the Admin SDK has no credentials, any call that presents a token gets
+`503`. That includes Vercel with only the `NEXT_PUBLIC_FIREBASE_*` variables
+set: a project ID alone is not enough, because token revocation checks need a
+service account. A malformed key, or a key Google rejects, also gets `503`.
+The endpoint never falls back to an open mode.
 
 Server env (see `.env.local.example`): `FIREBASE_SERVICE_ACCOUNT_KEY`
-(base64 service-account JSON; omit on GCP to use Application Default
-Credentials) and optionally `FIREBASE_FUNCTIONS_REGION`.
+(base64 service-account JSON; required everywhere except GCP runtimes that
+provide Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS`,
+Cloud Run, Cloud Functions or App Engine) and optionally
+`FIREBASE_FUNCTIONS_REGION`.
 
 ## Why `invntori-api` is not in this repo
 

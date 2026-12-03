@@ -78,6 +78,8 @@ export interface Company {
 // ── Employees ──────────────────────────────────────────────────────────────
 export interface Employee {
   id?: string;
+  /** Firebase Auth uid; older iOS bulk uploads leave it unset. */
+  uid?: string;
   name: string;
   email?: string;
   role?: string;

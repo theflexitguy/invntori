@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { AdminNotConfiguredError, isAdminCredentialError } from "@/lib/firebase-admin";
 
 export const OAUTH_SCOPE = "mcp";
 
@@ -20,6 +21,11 @@ export class OAuthNotConfiguredError extends Error {
     super("Bot connections are not configured on this server. An administrator must add FIREBASE_SERVICE_ACCOUNT_KEY.");
     this.name = "OAuthNotConfiguredError";
   }
+}
+
+/** The server, not the person or the bot, is missing or misusing its Firebase credentials. */
+export function isServerConfigError(err: unknown): boolean {
+  return err instanceof OAuthNotConfiguredError || err instanceof AdminNotConfiguredError || isAdminCredentialError(err);
 }
 
 /**

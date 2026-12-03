@@ -25,6 +25,7 @@ export function EditEmployeeSheet({
   employee,
   offices,
   editor,
+  lockOwnRole = false,
   onSave,
   onClose,
 }: {
@@ -32,6 +33,8 @@ export function EditEmployeeSheet({
   employee?: Employee;
   offices: Office[];
   editor: PermissionSubject;
+  /** A non-admin editing themselves: role and permissions are shown but cannot be changed. */
+  lockOwnRole?: boolean;
   onSave: (form: EmployeeForm, password?: string) => Promise<void>;
   onClose: () => void;
 }) {
@@ -65,6 +68,7 @@ export function EditEmployeeSheet({
   }
 
   function togglePermission(key: string) {
+    if (lockOwnRole) return;
     setPermissions((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
@@ -79,6 +83,7 @@ export function EditEmployeeSheet({
   }
 
   function setManager(v: boolean) {
+    if (lockOwnRole) return;
     setIsManager(v);
     if (v) setIsAdmin(false);
   }
@@ -188,11 +193,16 @@ export function EditEmployeeSheet({
               </div>
             )}
             {!isAdmin && (
-              <div className="flex items-center gap-3">
+              <div className={`flex items-center gap-3 ${lockOwnRole ? "opacity-50" : ""}`}>
                 <PeopleIcon className="w-[19px] h-[19px] text-[#30D158] shrink-0" />
                 <span className="text-[17px] text-white flex-1 min-w-0">Manager (Custom Access)</span>
                 <Switch checked={isManager} onChange={setManager} label="Manager" />
               </div>
+            )}
+            {lockOwnRole && (
+              <p className="text-[13px] text-[rgba(235,235,245,0.6)] leading-snug">
+                Only an admin can change your own role and permissions.
+              </p>
             )}
           </div>
         </CardSection>
@@ -258,7 +268,8 @@ export function EditEmployeeSheet({
                     <button
                       key={p.key}
                       onClick={() => togglePermission(p.key)}
-                      className="w-full flex items-center gap-3 py-2 text-left"
+                      disabled={lockOwnRole}
+                      className="w-full flex items-center gap-3 py-2 text-left disabled:opacity-50"
                     >
                       <span className="flex-1 min-w-0 text-[17px] text-white">{p.label}</span>
                       {permissions.has(p.key) ? (

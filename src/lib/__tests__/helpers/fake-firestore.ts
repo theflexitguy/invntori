@@ -13,6 +13,8 @@ export class FakeFirestore {
   private autoID = 0;
   /** Runs once, between a transaction's reads and its commit, to simulate a concurrent writer. */
   beforeCommit: (() => void) | null = null;
+  /** The next batch commit rejects with this error and writes nothing. */
+  failNextBatch: Error | null = null;
   transactionRuns = 0;
 
   constructor(seed: Record<string, Data> = {}) {
@@ -104,7 +106,12 @@ export class FakeFirestore {
           set: (ref: DocumentReference, data: Data, opts?: { merge?: boolean }) => (ops.push(() => this.write(ref.path, data, opts?.merge === true)), batch),
           update: (ref: DocumentReference, data: Data) => (ops.push(() => this.update(ref.path, data)), batch),
           delete: (ref: DocumentReference) => (ops.push(() => void this.store.delete(ref.path)), batch),
-          commit: async () => ops.forEach((op) => op()),
+          commit: async () => {
+            const failure = this.failNextBatch;
+            this.failNextBatch = null;
+            if (failure) throw failure;
+            ops.forEach((op) => op());
+          },
         };
         return batch;
       },

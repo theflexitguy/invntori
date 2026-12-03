@@ -4,12 +4,14 @@ import {
   initializeAuth,
   inMemoryPersistence,
   createUserWithEmailAndPassword,
+  deleteUser,
   sendPasswordResetEmail,
   signOut,
   type Auth,
 } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
 import { getFunctions } from "firebase/functions";
+import type { CreatedAccount } from "@/lib/employee-provisioning";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -30,16 +32,21 @@ const CREATOR_APP = "employee-creator";
 
 /**
  * Creates a Firebase Auth account for a new employee on a secondary app
- * instance, so the signed-in admin's own session is left untouched.
+ * instance, so the signed-in admin's own session is left untouched. The
+ * secondary app stays signed in as the new user until `release`, so `remove`
+ * can still delete the account if its records fail to save.
  */
-export async function createEmployeeAuthUser(email: string, password: string): Promise<string> {
+export async function createEmployeeAuthUser(email: string, password: string): Promise<CreatedAccount> {
   const creatorApp = getApps().some((a) => a.name === CREATOR_APP)
     ? getApp(CREATOR_APP)
     : initializeApp(firebaseConfig, CREATOR_APP);
   const creatorAuth = getAuth(creatorApp);
   const cred = await createUserWithEmailAndPassword(creatorAuth, email, password);
-  await signOut(creatorAuth);
-  return cred.user.uid;
+  return {
+    uid: cred.user.uid,
+    remove: () => deleteUser(cred.user),
+    release: () => signOut(creatorAuth),
+  };
 }
 
 const CONNECT_APP = "mcp-connect";

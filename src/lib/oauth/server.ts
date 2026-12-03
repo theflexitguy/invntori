@@ -4,7 +4,7 @@ import {
   ACCESS_TOKEN_TTL_S,
   CODE_TTL_S,
   OAUTH_SCOPE,
-  OAuthNotConfiguredError,
+  isServerConfigError,
   oauthUrls,
   REFRESH_TOKEN_TTL_S,
   SIGN_IN_MAX_AGE_S,
@@ -56,6 +56,8 @@ export class OAuthError extends Error {
 const invalidRequest = (message: string) => new OAuthError(400, "invalid_request", message);
 const invalidGrant = (message: string) => new OAuthError(400, "invalid_grant", message);
 const invalidClient = () => new OAuthError(401, "invalid_client", "Client authentication failed.");
+const serverNotConfigured = () =>
+  new OAuthError(503, "server_not_configured", "Firebase Admin credentials on this server are missing or were rejected.");
 
 /* ───────────────────────── Dynamic client registration (RFC 7591) ───────────────────────── */
 
@@ -245,7 +247,7 @@ async function loadEmployee(uid: string, deps: OAuthDeps): Promise<EmployeeRecor
     return await deps.findEmployee(uid);
   } catch (err) {
     if (err instanceof McpAuthError) throw new OAuthError(err.status, "access_denied", err.message);
-    if (err instanceof OAuthNotConfiguredError) throw err;
+    if (isServerConfigError(err)) throw serverNotConfigured();
     throw new OAuthError(503, "temporarily_unavailable", "Could not load your employee record. Try again.");
   }
 }
@@ -264,7 +266,7 @@ export async function signedInEmployee(idToken: string, deps: OAuthDeps): Promis
   try {
     account = await deps.verifyIdToken(idToken);
   } catch (err) {
-    if (err instanceof OAuthNotConfiguredError) throw err;
+    if (isServerConfigError(err)) throw serverNotConfigured();
     throw new OAuthError(401, "invalid_sign_in", "Your sign-in could not be verified. Sign in again.");
   }
   if (deps.now() - account.authTime > SIGN_IN_MAX_AGE_S * 1000) {

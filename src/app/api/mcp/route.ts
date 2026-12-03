@@ -4,7 +4,7 @@ import { adminAuthDeps, authenticateMcpCaller, bearerToken, McpAuthError, type M
 import { callableInvoker, handleRpc, PROTOCOL_VERSION, SERVER_INFO, type RpcRequest } from "@/lib/mcp/server";
 import type { ToolContext } from "@/lib/mcp/types";
 import { adminOAuthDeps, idTokenMinter } from "@/lib/oauth/admin";
-import { bearerChallenge, OAuthNotConfiguredError, requestOrigin } from "@/lib/oauth/config";
+import { bearerChallenge, isServerConfigError, requestOrigin } from "@/lib/oauth/config";
 import { authenticateOAuthCaller, isOAuthAccessToken } from "@/lib/oauth/server";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +28,7 @@ async function authenticate(req: NextRequest, origin: string): Promise<McpCaller
   try {
     deps = adminOAuthDeps();
   } catch (err) {
-    if (err instanceof OAuthNotConfiguredError) throw new McpAuthError(503, err.message);
+    if (isServerConfigError(err)) throw new McpAuthError(503, (err as Error).message);
     throw err;
   }
   return authenticateOAuthCaller(token, origin, deps);

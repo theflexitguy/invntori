@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { OAUTH_CORS_HEADERS, OAuthNotConfiguredError } from "@/lib/oauth/config";
+import { isServerConfigError, OAUTH_CORS_HEADERS } from "@/lib/oauth/config";
 import { OAuthError } from "@/lib/oauth/server";
 
 export function oauthJson(body: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -18,8 +18,9 @@ export function oauthErrorResponse(err: unknown, where: string) {
   if (err instanceof OAuthError) {
     return oauthJson(err.body(), err.status, err.code === "invalid_client" ? { "WWW-Authenticate": 'Basic realm="invntori"' } : {});
   }
-  if (err instanceof OAuthNotConfiguredError) {
-    return oauthJson({ error: "server_not_configured", error_description: err.message }, 503);
+  if (isServerConfigError(err)) {
+    const description = err instanceof Error ? err.message : "This server is not configured for bot connections.";
+    return oauthJson({ error: "server_not_configured", error_description: description }, 503);
   }
   console.error(`[oauth] ${where} failed:`, err instanceof Error ? err.name : "unknown error");
   return oauthJson({ error: "server_error", error_description: "Something went wrong. Try again." }, 500);

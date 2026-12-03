@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useState, useMemo } from "react";
-import { collection, doc, getDocs, setDoc, Timestamp } from "firebase/firestore";
+import { collection, doc, getDocs, writeBatch, Timestamp } from "firebase/firestore";
 import Link from "next/link";
 import { db, createEmployeeAuthUser } from "@/lib/firebase";
 import { newEmployeeDoc, type EmployeeForm } from "@/lib/employee-records";
+import { provisionEmployee, recordsFailureMessage } from "@/lib/employee-provisioning";
 import { EditEmployeeSheet } from "./[id]/EditEmployeeSheet";
 import { useAuth } from "@/context/AuthContext";
 import { Spinner } from "@/components/ui/Spinner";
@@ -46,12 +47,21 @@ export default function EmployeesPage() {
 
   async function addEmployee(form: EmployeeForm, password?: string) {
     if (!user?.companyID || !password) return;
-    const uid = await createEmployeeAuthUser(form.email.trim().toLowerCase(), password);
-    await setDoc(
-      doc(db, "companies", user.companyID, "Employees", uid),
-      newEmployeeDoc(form, user, { uid, companyID: user.companyID })
-    );
-    await setDoc(doc(db, "userCompanyIndex", uid), { companyID: user.companyID, updatedAt: Timestamp.now() }, { merge: true });
+    const cid = user.companyID;
+    const result = await provisionEmployee({
+      createAccount: () => createEmployeeAuthUser(form.email.trim().toLowerCase(), password),
+      writeRecords: async (uid) => {
+        const batch = writeBatch(db);
+        batch.set(doc(db, "companies", cid, "Employees", uid), newEmployeeDoc(form, user, { uid, companyID: cid }));
+        batch.set(doc(db, "userCompanyIndex", uid), { companyID: cid, updatedAt: Timestamp.now() }, { merge: true });
+        await batch.commit();
+      },
+    });
+    if (!result.ok) {
+      if (result.stage === "account") throw result.error;
+      const message = recordsFailureMessage(result);
+      throw new Error(message.charAt(0).toUpperCase() + message.slice(1) + ".");
+    }
     setShowAdd(false);
     await load();
   }

@@ -3,7 +3,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { AuthNotice, AuthScreen, authCardClass } from "@/components/auth/AuthScreen";
 import { adminOAuthDeps } from "@/lib/oauth/admin";
-import { OAuthNotConfiguredError, requestOrigin } from "@/lib/oauth/config";
+import { isServerConfigError, requestOrigin } from "@/lib/oauth/config";
 import { checkAuthorizeRequest, type AuthorizeCheck, type AuthorizeParams } from "@/lib/oauth/server";
 import ConnectFlow from "./ConnectFlow";
 
@@ -30,7 +30,7 @@ async function load(params: AuthorizeParams): Promise<Load> {
   try {
     return await checkAuthorizeRequest(params, requestOrigin(await headers()), adminOAuthDeps());
   } catch (err) {
-    if (err instanceof OAuthNotConfiguredError) return { kind: "not-configured" };
+    if (isServerConfigError(err)) return { kind: "not-configured" };
     console.error("[oauth] authorize page failed:", err instanceof Error ? err.name : "unknown error");
     return { kind: "error" };
   }
