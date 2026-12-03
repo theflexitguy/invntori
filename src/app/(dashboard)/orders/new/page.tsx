@@ -5,6 +5,7 @@ import { collection, getDocs, doc, writeBatch, serverTimestamp } from "firebase/
 import { useRouter } from "next/navigation";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can, canSeeWarehouse } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { NavBarRight } from "@/components/layout/NavBarSlot";
 import {
@@ -90,7 +91,7 @@ export default function LogPurchaseOrderPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (user && !user.isAdmin) router.replace("/orders");
+    if (user && !can(user, "purchaseOrders.create")) router.replace("/inventory");
   }, [user, router]);
 
   useEffect(() => {
@@ -102,6 +103,7 @@ export default function LogPurchaseOrderPage() {
     ]).then(([whSnap, pSnap]) => {
       setWarehouses(
         whSnap.docs
+          .filter((d) => canSeeWarehouse(user, { officeID: d.data().officeID }))
           .map((d) => ({ id: d.id, name: d.data().name as string }))
           .sort((a, b) => a.name.localeCompare(b.name))
       );
@@ -145,7 +147,7 @@ export default function LogPurchaseOrderPage() {
       const mapped = validItems.map((i) => ({
         productID: i.productID,
         productName: i.productName.trim(),
-        quantity: parseFloat(i.quantity),
+        quantity: Math.trunc(parseFloat(i.quantity)),
         unit: i.unit.trim(),
         ...(i.unitCost.trim() && !isNaN(parseFloat(i.unitCost))
           ? { unitCost: parseFloat(i.unitCost) }
@@ -166,7 +168,7 @@ export default function LogPurchaseOrderPage() {
         warehouseName: wh?.name ?? "",
         createdAt: serverTimestamp(),
         createdByUID: user.uid,
-        createdByName: user.displayName ?? user.email ?? "",
+        createdByName: user.name || user.displayName || user.email || "",
         ...(total > 0 ? { totalCost: total } : {}),
         ...(vendorRef.trim() ? { vendorRef: vendorRef.trim() } : {}),
         ...(notes.trim() ? { notes: notes.trim() } : {}),
@@ -195,7 +197,7 @@ export default function LogPurchaseOrderPage() {
     }
   }
 
-  if (!user?.isAdmin) return null;
+  if (!can(user, "purchaseOrders.create")) return null;
 
   if (loading) {
     return (

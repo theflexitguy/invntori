@@ -7,6 +7,7 @@ import {
 import { useRouter, useParams } from "next/navigation";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import { NavBarRight } from "@/components/layout/NavBarSlot";
 import {
@@ -103,7 +104,7 @@ export default function EditPurchaseOrderPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (user && !user.isAdmin) router.replace("/orders");
+    if (user && !can(user, "purchaseOrders.edit")) router.replace("/inventory");
   }, [user, router]);
 
   useEffect(() => {
@@ -263,7 +264,7 @@ export default function EditPurchaseOrderPage() {
     }
   }
 
-  if (!user?.isAdmin) return null;
+  if (!can(user, "purchaseOrders.edit")) return null;
 
   if (loading) {
     return (
