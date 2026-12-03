@@ -92,7 +92,6 @@ function checkRedirectUri(value: unknown): string {
 
 function cleanClientName(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  // eslint-disable-next-line no-control-regex
   const name = value.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 100);
   return name || null;
 }
