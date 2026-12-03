@@ -1,4 +1,4 @@
-import type { DocumentReference, Firestore } from "firebase-admin/firestore";
+import type { DocumentReference, Firestore, Transaction } from "firebase-admin/firestore";
 import { safeEqual, sealRecord } from "@/lib/oauth/crypto";
 
 export type ClientAuthMethod = "none" | "client_secret_post" | "client_secret_basic";
@@ -55,6 +55,18 @@ export interface StoredRefreshToken {
   usedAt: number | null;
 }
 
+/** Tokens to write together with consuming a code or refresh token. Ids are keyed hashes. */
+export interface TokenIssue {
+  grantId: string;
+  accessTokenId: string;
+  accessToken: StoredAccessToken;
+  refreshTokenId: string;
+  refreshToken: StoredRefreshToken;
+}
+
+/** `issued` is false when the code or token was already used (or the grant revoked) inside the transaction; nothing was written then. */
+export type Claim<T> = { previous: T; issued: boolean } | null;
+
 /**
  * Tokens and codes are stored under a keyed hash of their value, never the
  * value itself. Client ids and grant ids are random and not secret.
@@ -63,17 +75,23 @@ export interface OAuthStore {
   getClient(clientId: string): Promise<StoredClient | null>;
   putClient(clientId: string, client: StoredClient): Promise<void>;
   putCode(id: string, code: StoredCode): Promise<void>;
-  /** Atomically marks an unused code as used by `grantId`. Returns the code as it was before the call. */
-  claimCode(id: string, grantId: string, now: number): Promise<StoredCode | null>;
-  putGrant(grantId: string, grant: StoredGrant): Promise<void>;
+  getCode(id: string): Promise<StoredCode | null>;
+  /**
+   * One transaction: if the code is still unused, mark it used by
+   * `issue.grantId` and create that grant and its first tokens. A replay can
+   * therefore never find the code used without its grant existing.
+   */
+  redeemCode(id: string, now: number, grant: StoredGrant, issue: TokenIssue): Promise<Claim<StoredCode>>;
   getGrant(grantId: string): Promise<StoredGrant | null>;
   revokeGrant(grantId: string, now: number): Promise<void>;
-  putAccessToken(id: string, token: StoredAccessToken): Promise<void>;
   getAccessToken(id: string): Promise<StoredAccessToken | null>;
-  putRefreshToken(id: string, token: StoredRefreshToken): Promise<void>;
   getRefreshToken(id: string): Promise<StoredRefreshToken | null>;
-  /** Atomically marks an unused refresh token as used. Returns the token as it was before the call. */
-  claimRefreshToken(id: string, now: number): Promise<StoredRefreshToken | null>;
+  /**
+   * One transaction: if the refresh token is unused and its grant is not
+   * revoked, mark it used and write the replacement tokens. The old token is
+   * only ever consumed together with the new ones being stored.
+   */
+  rotateRefreshToken(id: string, now: number, issue: TokenIssue): Promise<Claim<StoredRefreshToken>>;
 }
 
 export const OAUTH_COLLECTIONS = {
@@ -109,34 +127,53 @@ export function firestoreOAuthStore(db: Firestore, key: Buffer): OAuthStore {
     return snap.exists ? open<T>(doc.path, snap.data()) : null;
   };
 
-  /** Reads, optionally rewrites, and returns the record as it was, in one transaction. */
-  const update = <T extends object>(collection: string, id: string, change: (current: T) => T | null) =>
-    db.runTransaction(async (tx) => {
-      const doc: DocumentReference = ref(collection, id);
-      const snap = await tx.get(doc);
-      const current = snap.exists ? open<T>(doc.path, snap.data()) : null;
-      if (!current) return null;
-      const next = change(current);
-      if (next) tx.set(doc, sealed(doc.path, next));
-      return current;
-    });
+  const sealedSet = (tx: Transaction, collection: string, id: string, record: object) => {
+    const doc = ref(collection, id);
+    tx.set(doc, sealed(doc.path, record));
+  };
+  const writeTokens = (tx: Transaction, issue: TokenIssue) => {
+    sealedSet(tx, OAUTH_COLLECTIONS.accessTokens, issue.accessTokenId, issue.accessToken);
+    sealedSet(tx, OAUTH_COLLECTIONS.refreshTokens, issue.refreshTokenId, issue.refreshToken);
+  };
+  const txGet = async <T extends object>(tx: Transaction, collection: string, id: string): Promise<T | null> => {
+    const doc: DocumentReference = ref(collection, id);
+    const snap = await tx.get(doc);
+    return snap.exists ? open<T>(doc.path, snap.data()) : null;
+  };
 
   return {
     getClient: (id) => get<StoredClient>(OAUTH_COLLECTIONS.clients, id),
     putClient: (id, client) => put(OAUTH_COLLECTIONS.clients, id, client),
     putCode: (id, code) => put(OAUTH_COLLECTIONS.codes, id, code),
-    claimCode: (id, grantId, now) =>
-      update<StoredCode>(OAUTH_COLLECTIONS.codes, id, (c) => (c.usedAt === null ? { ...c, usedAt: now, grantId } : null)),
-    putGrant: (id, grant) => put(OAUTH_COLLECTIONS.grants, id, grant),
+    getCode: (id) => get<StoredCode>(OAUTH_COLLECTIONS.codes, id),
+    redeemCode: (id, now, grant, issue) =>
+      db.runTransaction(async (tx) => {
+        const code = await txGet<StoredCode>(tx, OAUTH_COLLECTIONS.codes, id);
+        if (!code) return null;
+        if (code.usedAt !== null) return { previous: code, issued: false };
+        sealedSet(tx, OAUTH_COLLECTIONS.codes, id, { ...code, usedAt: now, grantId: issue.grantId });
+        sealedSet(tx, OAUTH_COLLECTIONS.grants, issue.grantId, grant);
+        writeTokens(tx, issue);
+        return { previous: code, issued: true };
+      }),
     getGrant: (id) => get<StoredGrant>(OAUTH_COLLECTIONS.grants, id),
     revokeGrant: async (id, now) => {
-      await update<StoredGrant>(OAUTH_COLLECTIONS.grants, id, (g) => (g.revokedAt === null ? { ...g, revokedAt: now } : null));
+      await db.runTransaction(async (tx) => {
+        const grant = await txGet<StoredGrant>(tx, OAUTH_COLLECTIONS.grants, id);
+        if (grant && grant.revokedAt === null) sealedSet(tx, OAUTH_COLLECTIONS.grants, id, { ...grant, revokedAt: now });
+      });
     },
-    putAccessToken: (id, token) => put(OAUTH_COLLECTIONS.accessTokens, id, token),
     getAccessToken: (id) => get<StoredAccessToken>(OAUTH_COLLECTIONS.accessTokens, id),
-    putRefreshToken: (id, token) => put(OAUTH_COLLECTIONS.refreshTokens, id, token),
     getRefreshToken: (id) => get<StoredRefreshToken>(OAUTH_COLLECTIONS.refreshTokens, id),
-    claimRefreshToken: (id, now) =>
-      update<StoredRefreshToken>(OAUTH_COLLECTIONS.refreshTokens, id, (t) => (t.usedAt === null ? { ...t, usedAt: now } : null)),
+    rotateRefreshToken: (id, now, issue) =>
+      db.runTransaction(async (tx) => {
+        const token = await txGet<StoredRefreshToken>(tx, OAUTH_COLLECTIONS.refreshTokens, id);
+        if (!token) return null;
+        const grant = await txGet<StoredGrant>(tx, OAUTH_COLLECTIONS.grants, token.grantId);
+        if (token.usedAt !== null || !grant || grant.revokedAt !== null) return { previous: token, issued: false };
+        sealedSet(tx, OAUTH_COLLECTIONS.refreshTokens, id, { ...token, usedAt: now });
+        writeTokens(tx, issue);
+        return { previous: token, issued: true };
+      }),
   };
 }

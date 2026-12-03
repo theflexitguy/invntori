@@ -435,6 +435,53 @@ describe("token endpoint: authorization code + PKCE", () => {
     expect((await authError(authenticateOAuthCaller(tokens.access_token, ORIGIN, h.deps))).status).toBe(401);
   });
 
+  it("two exchanges of one code racing: one gets tokens, the other fails and revokes them", async () => {
+    const h = harness();
+    const c = await connect(h);
+    const store = h.deps.store;
+    let reads = 0;
+    let release!: () => void;
+    const bothRead = new Promise<void>((r) => (release = r));
+    const racing: OAuthDeps = {
+      ...h.deps,
+      store: { ...store, getCode: async (id) => { const code = await store.getCode(id); if (++reads === 2) release(); await bothRead; return code; } },
+    };
+    const body = () =>
+      form({ grant_type: "authorization_code", code: c.code, redirect_uri: REDIRECT, client_id: c.client.client_id, code_verifier: c.verifier });
+    const results = await Promise.allSettled([tokenRequest(body(), null, ORIGIN, racing), tokenRequest(body(), null, ORIGIN, racing)]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const loser = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+    expect(loser.reason).toMatchObject({ code: "invalid_grant" });
+    const winner = (results.find((r) => r.status === "fulfilled") as PromiseFulfilledResult<{ access_token: string; refresh_token: string }>).value;
+    expect((await authError(authenticateOAuthCaller(winner.access_token, ORIGIN, h.deps))).status).toBe(401);
+    const refreshed = tokenRequest(form({ grant_type: "refresh_token", refresh_token: winner.refresh_token, client_id: c.client.client_id }), null, ORIGIN, h.deps);
+    expect((await oauthError(refreshed)).code).toBe("invalid_grant");
+    expect(h.fs.paths(`${OAUTH_COLLECTIONS.grants}/`)).toHaveLength(1);
+  });
+
+  it("writes the used code, its grant and its tokens in one commit", async () => {
+    const h = harness();
+    const c = await connect(h);
+    h.fs.beforeCommit = () => {
+      throw new Error("firestore unavailable");
+    };
+    await expect(exchange(h, c)).rejects.toThrow("firestore unavailable");
+    expect(h.fs.paths(`${OAUTH_COLLECTIONS.grants}/`)).toEqual([]);
+    expect(h.fs.paths(`${OAUTH_COLLECTIONS.accessTokens}/`)).toEqual([]);
+    expect((await exchange(h, c)).access_token).toMatch(/^invntori_at_/);
+  });
+
+  it("a temporary failure while checking the employee leaves the code usable", async () => {
+    const h = harness();
+    const c = await connect(h);
+    const flaky = { ...h.deps, accountStatus: () => Promise.reject(new Error("auth backend unavailable")) };
+    const err = await oauthError(
+      tokenRequest(form({ grant_type: "authorization_code", code: c.code, redirect_uri: REDIRECT, client_id: c.client.client_id, code_verifier: c.verifier }), null, ORIGIN, flaky)
+    );
+    expect(err).toMatchObject({ status: 503, code: "temporarily_unavailable" });
+    expect((await exchange(h, c)).access_token).toMatch(/^invntori_at_/);
+  });
+
   it("will not issue tokens if the employee was deactivated after pressing Allow", async () => {
     const h = harness();
     const c = await connect(h);
@@ -515,6 +562,47 @@ describe("token endpoint: refresh", () => {
     const { h, tokens } = await connected();
     const other = await registerPublicClient(h);
     expect((await oauthError(refresh(h, other.client_id, tokens.refresh_token))).code).toBe("invalid_grant");
+  });
+
+  it("a temporary failure while re-checking the employee does not consume the refresh token", async () => {
+    const { h, c, tokens } = await connected();
+    for (const flaky of [
+      { ...h.deps, accountStatus: () => Promise.reject(new Error("auth backend unavailable")) },
+      { ...h.deps, findEmployee: () => Promise.reject(new Error("firestore unavailable")) },
+    ]) {
+      const err = await oauthError(tokenRequest(form({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: c.client.client_id }), null, ORIGIN, flaky));
+      expect(err).toMatchObject({ status: 503, code: "temporarily_unavailable" });
+    }
+    expect(await authenticateOAuthCaller(tokens.access_token, ORIGIN, h.deps)).toMatchObject({ uid: "u-emp" });
+    const retried = await refresh(h, c.client.client_id, tokens.refresh_token);
+    expect(await authenticateOAuthCaller(retried.access_token, ORIGIN, h.deps)).toMatchObject({ uid: "u-emp" });
+  });
+
+  it("a failed write while rotating leaves the old refresh token usable", async () => {
+    const { h, c, tokens } = await connected();
+    h.fs.beforeCommit = () => {
+      throw new Error("firestore unavailable");
+    };
+    await expect(refresh(h, c.client.client_id, tokens.refresh_token)).rejects.toThrow("firestore unavailable");
+    const retried = await refresh(h, c.client.client_id, tokens.refresh_token);
+    expect(await authenticateOAuthCaller(retried.access_token, ORIGIN, h.deps)).toMatchObject({ uid: "u-emp" });
+  });
+
+  it("two refreshes racing with one token end the connection, like any reuse", async () => {
+    const { h, c, tokens } = await connected();
+    const store = h.deps.store;
+    let reads = 0;
+    let release!: () => void;
+    const bothRead = new Promise<void>((r) => (release = r));
+    const racing: OAuthDeps = {
+      ...h.deps,
+      store: { ...store, getRefreshToken: async (id) => { const t = await store.getRefreshToken(id); if (++reads === 2) release(); await bothRead; return t; } },
+    };
+    const body = () => form({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: c.client.client_id });
+    const results = await Promise.allSettled([tokenRequest(body(), null, ORIGIN, racing), tokenRequest(body(), null, ORIGIN, racing)]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const winner = (results.find((r) => r.status === "fulfilled") as PromiseFulfilledResult<{ access_token: string }>).value;
+    expect((await authError(authenticateOAuthCaller(winner.access_token, ORIGIN, h.deps))).status).toBe(401);
   });
 
   it("revocation ends the connection", async () => {

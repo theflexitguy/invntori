@@ -11,7 +11,7 @@ import {
   TOKEN_PREFIX,
 } from "@/lib/oauth/config";
 import { keyedHash, PKCE_CHALLENGE, randomToken, safeEqual, verifyPkce } from "@/lib/oauth/crypto";
-import type { ClientAuthMethod, OAuthStore, StoredClient, StoredGrant } from "@/lib/oauth/store";
+import type { ClientAuthMethod, OAuthStore, StoredClient, StoredCode, StoredGrant, TokenIssue } from "@/lib/oauth/store";
 
 export interface SignedInAccount {
   uid: string;
@@ -364,12 +364,15 @@ export async function grantCaller(grant: Pick<StoredGrant, "uid" | "companyID" |
   return caller;
 }
 
-async function issueTokens(grantId: string, grant: StoredGrant, deps: OAuthDeps) {
+/** New token values and the records to store for them; nothing is written here. */
+function newTokens(grantId: string, grant: StoredGrant, deps: OAuthDeps) {
   const now = deps.now();
   const accessToken = randomToken(TOKEN_PREFIX.access);
   const refreshToken = randomToken(TOKEN_PREFIX.refresh);
-  await Promise.all([
-    deps.store.putAccessToken(keyedHash(deps.key, accessToken), {
+  const issue: TokenIssue = {
+    grantId,
+    accessTokenId: keyedHash(deps.key, accessToken),
+    accessToken: {
       grantId,
       clientId: grant.clientId,
       uid: grant.uid,
@@ -377,24 +380,25 @@ async function issueTokens(grantId: string, grant: StoredGrant, deps: OAuthDeps)
       scope: grant.scope,
       resource: grant.resource,
       expiresAt: now + ACCESS_TOKEN_TTL_S * 1000,
-    }),
-    deps.store.putRefreshToken(keyedHash(deps.key, refreshToken), {
-      grantId,
-      clientId: grant.clientId,
-      expiresAt: now + REFRESH_TOKEN_TTL_S * 1000,
-      usedAt: null,
-    }),
-  ]);
-  return { access_token: accessToken, token_type: "Bearer", expires_in: ACCESS_TOKEN_TTL_S, refresh_token: refreshToken, scope: grant.scope };
+    },
+    refreshTokenId: keyedHash(deps.key, refreshToken),
+    refreshToken: { grantId, clientId: grant.clientId, expiresAt: now + REFRESH_TOKEN_TTL_S * 1000, usedAt: null },
+  };
+  const response = { access_token: accessToken, token_type: "Bearer", expires_in: ACCESS_TOKEN_TTL_S, refresh_token: refreshToken, scope: grant.scope };
+  return { issue, response };
 }
 
-/** Turns a grant that no longer holds into invalid_grant, revoking it so it cannot be retried. */
-async function stillAllowed(grantId: string, grant: StoredGrant, deps: OAuthDeps) {
+/**
+ * Runs before anything is consumed, so a temporary failure (503) leaves the
+ * code or refresh token usable for a retry. A grant that no longer holds
+ * becomes invalid_grant and, when it already exists, is revoked.
+ */
+async function requireStillAllowed(grant: StoredGrant, deps: OAuthDeps, existingGrantId: string | null) {
   try {
     await grantCaller(grant, deps);
   } catch (err) {
     if (err instanceof McpAuthError && err.status === 503) throw new OAuthError(503, "temporarily_unavailable", err.message);
-    await deps.store.revokeGrant(grantId, deps.now());
+    if (existingGrantId) await deps.store.revokeGrant(existingGrantId, deps.now());
     throw invalidGrant(err instanceof McpAuthError ? err.message : "This connection is no longer allowed.");
   }
 }
@@ -406,6 +410,12 @@ function checkResourceParam(form: URLSearchParams, expected: string, origin: str
   }
 }
 
+const codeReplayed = async (code: StoredCode, deps: OAuthDeps) => {
+  // RFC 6749 §4.1.2: a replayed code revokes what it already issued.
+  if (code.grantId) await deps.store.revokeGrant(code.grantId, deps.now());
+  return invalidGrant("The authorization code was already used.");
+};
+
 async function exchangeCode(form: URLSearchParams, clientId: string, origin: string, deps: OAuthDeps) {
   const code = form.get("code");
   const verifier = form.get("code_verifier");
@@ -413,14 +423,10 @@ async function exchangeCode(form: URLSearchParams, clientId: string, origin: str
   if (!verifier) throw invalidRequest("code_verifier is required (PKCE).");
 
   const now = deps.now();
-  const grantId = randomBytes(16).toString("base64url");
-  const stored = await deps.store.claimCode(keyedHash(deps.key, code), grantId, now);
+  const codeId = keyedHash(deps.key, code);
+  const stored = await deps.store.getCode(codeId);
   if (!stored) throw invalidGrant("The authorization code is not valid.");
-  if (stored.usedAt !== null) {
-    // RFC 6749 §4.1.2: a replayed code revokes what it already issued.
-    if (stored.grantId) await deps.store.revokeGrant(stored.grantId, now);
-    throw invalidGrant("The authorization code was already used.");
-  }
+  if (stored.usedAt !== null) throw await codeReplayed(stored, deps);
   if (stored.clientId !== clientId) throw invalidGrant("The authorization code was issued to another client.");
   if (stored.expiresAt <= now) throw invalidGrant("The authorization code has expired. Connect again.");
   const redirectUri = form.get("redirect_uri");
@@ -438,28 +444,47 @@ async function exchangeCode(form: URLSearchParams, clientId: string, origin: str
     createdAt: now,
     revokedAt: null,
   };
-  await deps.store.putGrant(grantId, grant);
-  await stillAllowed(grantId, grant, deps);
-  return issueTokens(grantId, grant, deps);
+  await requireStillAllowed(grant, deps, null);
+
+  const grantId = randomBytes(16).toString("base64url");
+  const tokens = newTokens(grantId, grant, deps);
+  const claim = await deps.store.redeemCode(codeId, now, grant, tokens.issue);
+  if (!claim) throw invalidGrant("The authorization code is not valid.");
+  if (!claim.issued) throw await codeReplayed(claim.previous, deps);
+  return tokens.response;
 }
 
-/** Refresh tokens rotate: each one works once, and presenting a used one ends the whole connection. */
+/**
+ * Refresh tokens rotate: each one works once, and presenting a used one ends
+ * the whole connection. Every check runs before the token is consumed, and it
+ * is consumed in the same transaction that stores its replacement.
+ */
 async function refresh(form: URLSearchParams, clientId: string, origin: string, deps: OAuthDeps) {
   const token = form.get("refresh_token");
   if (!token) throw invalidRequest("refresh_token is required.");
   const now = deps.now();
-  const previous = await deps.store.claimRefreshToken(keyedHash(deps.key, token), now);
-  if (!previous) throw invalidGrant("The refresh token is not valid.");
-  if (previous.usedAt !== null || previous.clientId !== clientId) {
-    await deps.store.revokeGrant(previous.grantId, now);
-    throw invalidGrant("The refresh token was already used. Connect the bot again.");
-  }
-  if (previous.expiresAt <= now) throw invalidGrant("The connection expired. Connect the bot again.");
-  const grant = await deps.store.getGrant(previous.grantId);
+  const tokenId = keyedHash(deps.key, token);
+  const current = await deps.store.getRefreshToken(tokenId);
+  if (!current) throw invalidGrant("The refresh token is not valid.");
+  const reused = async () => {
+    await deps.store.revokeGrant(current.grantId, deps.now());
+    return invalidGrant("The refresh token was already used. Connect the bot again.");
+  };
+  if (current.usedAt !== null || current.clientId !== clientId) throw await reused();
+  if (current.expiresAt <= now) throw invalidGrant("The connection expired. Connect the bot again.");
+  const grant = await deps.store.getGrant(current.grantId);
   if (!grant || grant.revokedAt !== null) throw invalidGrant("This connection was ended. Connect the bot again.");
   checkResourceParam(form, grant.resource, origin);
-  await stillAllowed(previous.grantId, grant, deps);
-  return issueTokens(previous.grantId, grant, deps);
+  await requireStillAllowed(grant, deps, current.grantId);
+
+  const tokens = newTokens(current.grantId, grant, deps);
+  const claim = await deps.store.rotateRefreshToken(tokenId, now, tokens.issue);
+  if (!claim) throw invalidGrant("The refresh token is not valid.");
+  if (!claim.issued) {
+    if (claim.previous.usedAt !== null) throw await reused();
+    throw invalidGrant("This connection was ended. Connect the bot again.");
+  }
+  return tokens.response;
 }
 
 export async function tokenRequest(form: URLSearchParams, authorization: string | null, origin: string, deps: OAuthDeps) {
