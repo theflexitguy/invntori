@@ -66,7 +66,10 @@ export default function ProductsPage() {
   async function toggleRetire(product: Product) {
     if (!user?.companyID || !product.id) return;
     const nowRetired = !product.isRetired;
-    await updateDoc(doc(db, "companies", user.companyID, "products", product.id), { isRetired: nowRetired });
+    await updateDoc(doc(db, "companies", user.companyID, "products", product.id), {
+      isRetired: nowRetired,
+      retiredAt: nowRetired ? Timestamp.now() : deleteField(),
+    });
     setProducts((prev) => prev.map((p) => p.id === product.id ? { ...p, isRetired: nowRetired } : p));
   }
 
