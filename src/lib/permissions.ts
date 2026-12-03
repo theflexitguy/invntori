@@ -309,6 +309,14 @@ export function canSeeEquipment(subject: PermissionSubject, equipment: { current
   return can(subject, "equipment.manage") || equipment.currentHolderUID === subject.uid;
 }
 
+/**
+ * iOS lets anyone with manageEmployees edit any record. Admin records are
+ * kept to admins so a manager cannot demote, deactivate or delete them.
+ */
+export function canModifyEmployee(editor: PermissionSubject, target: { isAdmin?: unknown }): boolean {
+  return can(editor, "employees.manage") && (editor.isAdmin || target.isAdmin !== true);
+}
+
 /** The `role` string iOS writes next to the isAdmin/isManager flags. */
 export function roleFor(flags: { isAdmin: boolean; isManager: boolean }): "admin" | "manager" | "employee" {
   if (flags.isAdmin) return "admin";

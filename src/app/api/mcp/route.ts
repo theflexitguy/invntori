@@ -1,81 +1,56 @@
 import { NextRequest, NextResponse } from "next/server";
-import { TOOLS, callTool } from "@/lib/mcp-tools";
+import { adminProjectId, getAdminAuth, getAdminDb } from "@/lib/firebase-admin";
+import { adminAuthDeps, authenticateMcpCaller, McpAuthError } from "@/lib/mcp/auth";
+import { callableInvoker, handleRpc, PROTOCOL_VERSION, SERVER_INFO, type RpcRequest } from "@/lib/mcp/server";
+import type { ToolContext } from "@/lib/mcp/types";
 
-const API_KEY = process.env.MCP_API_KEY;
-const COMPANY_ID = process.env.MCP_COMPANY_ID ?? "";
-
-function rpcOk(id: unknown, result: unknown) {
-  return NextResponse.json({ jsonrpc: "2.0", id, result });
-}
-
-function rpcError(id: unknown, code: number, message: string) {
-  return NextResponse.json({ jsonrpc: "2.0", id, error: { code, message } });
-}
-
-function checkAuth(req: NextRequest): boolean {
-  if (!API_KEY) return true;
-  const auth = req.headers.get("authorization") ?? req.headers.get("x-api-key") ?? "";
-  const token = auth.replace(/^Bearer\s+/i, "").trim();
-  return token === API_KEY;
-}
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 export async function GET() {
   return NextResponse.json({
-    name: "invntori",
-    version: "1.0.0",
-    description: "MCP server for the Invntori inventory management platform",
+    ...SERVER_INFO,
+    protocolVersion: PROTOCOL_VERSION,
     transport: "http",
+    auth: "Authorization: Bearer <Firebase ID token of an active inventory employee>",
   });
 }
 
 export async function POST(req: NextRequest) {
-  if (!checkAuth(req)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  let caller;
+  try {
+    caller = await authenticateMcpCaller(req.headers.get("authorization"), adminAuthDeps());
+  } catch (err) {
+    if (err instanceof McpAuthError) {
+      return NextResponse.json(
+        { error: err.message },
+        { status: err.status, headers: err.status === 401 ? { "WWW-Authenticate": 'Bearer realm="invntori"' } : undefined }
+      );
+    }
+    console.error("[mcp] authentication failed", err);
+    return NextResponse.json({ error: "Authentication failed" }, { status: 503 });
   }
 
-  if (!COMPANY_ID) {
-    return NextResponse.json({ error: "MCP_COMPANY_ID not configured" }, { status: 500 });
-  }
-
-  let body: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+  let body: unknown;
   try {
     body = await req.json();
   } catch {
-    return rpcError(null, -32700, "Parse error");
+    return NextResponse.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
   }
 
-  const { id, method, params } = body;
+  const db = getAdminDb();
+  const ctx: ToolContext = {
+    db,
+    caller,
+    company: db.collection("companies").doc(caller.companyID),
+    auth: getAdminAuth,
+    callFunction: callableInvoker(adminProjectId(), caller.idToken),
+  };
 
-  switch (method) {
-    case "initialize":
-      return rpcOk(id, {
-        protocolVersion: "2024-11-05",
-        capabilities: { tools: {} },
-        serverInfo: { name: "invntori", version: "1.0.0" },
-      });
-
-    case "notifications/initialized":
-      return new NextResponse(null, { status: 204 });
-
-    case "ping":
-      return rpcOk(id, {});
-
-    case "tools/list":
-      return rpcOk(id, { tools: TOOLS });
-
-    case "tools/call": {
-      const toolName = (params?.name ?? "") as string;
-      const toolArgs = (params?.arguments ?? {}) as Record<string, unknown>;
-      try {
-        const result = await callTool(toolName, toolArgs, COMPANY_ID);
-        return rpcOk(id, result);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "Tool execution failed";
-        return rpcError(id, -32603, msg);
-      }
-    }
-
-    default:
-      return rpcError(id, -32601, `Method not found: ${method}`);
+  if (Array.isArray(body)) {
+    const responses = (await Promise.all(body.map((m) => handleRpc(m as RpcRequest, ctx)))).filter((r) => r !== null);
+    return responses.length > 0 ? NextResponse.json(responses) : new NextResponse(null, { status: 202 });
   }
+  const response = await handleRpc(body as RpcRequest, ctx);
+  return response ? NextResponse.json(response) : new NextResponse(null, { status: 202 });
 }

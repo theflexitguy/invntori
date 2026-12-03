@@ -3,6 +3,7 @@ import {
   CAPABILITIES,
   MANAGE_PERMISSIONS,
   can,
+  canModifyEmployee,
   canSeeEquipment,
   canSeeWarehouse,
   parseManagePermissions,
@@ -182,5 +183,15 @@ describe("visibility", () => {
     expect(roleFor({ isAdmin: true, isManager: true })).toBe("admin");
     expect(roleFor({ isAdmin: false, isManager: true })).toBe("manager");
     expect(roleFor({ isAdmin: false, isManager: false })).toBe("employee");
+  });
+});
+
+describe("canModifyEmployee", () => {
+  const hr: PermissionSubject = { uid: "hr", isAdmin: false, isManager: true, managePermissions: ["manageEmployees"] };
+  it("lets employee managers edit non-admins but not admins", () => {
+    expect(canModifyEmployee(hr, { isAdmin: false })).toBe(true);
+    expect(canModifyEmployee(hr, { isAdmin: true })).toBe(false);
+    expect(canModifyEmployee(admin, { isAdmin: true })).toBe(true);
+    expect(canModifyEmployee(employee, { isAdmin: false })).toBe(false);
   });
 });
