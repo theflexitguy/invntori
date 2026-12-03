@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminProjectId, getAdminAuth, getAdminDb } from "@/lib/firebase-admin";
-import { adminAuthDeps, authenticateMcpCaller, McpAuthError } from "@/lib/mcp/auth";
+import { adminAuthDeps, authenticateMcpCaller, bearerToken, McpAuthError, type McpCaller } from "@/lib/mcp/auth";
 import { callableInvoker, handleRpc, PROTOCOL_VERSION, SERVER_INFO, type RpcRequest } from "@/lib/mcp/server";
 import type { ToolContext } from "@/lib/mcp/types";
+import { adminOAuthDeps, idTokenMinter } from "@/lib/oauth/admin";
+import { bearerChallenge, isServerConfigError, requestOrigin } from "@/lib/oauth/config";
+import { authenticateOAuthCaller, isOAuthAccessToken } from "@/lib/oauth/server";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -12,19 +15,36 @@ export async function GET() {
     ...SERVER_INFO,
     protocolVersion: PROTOCOL_VERSION,
     transport: "http",
-    auth: "Authorization: Bearer <Firebase ID token of an active inventory employee>",
+    auth: "OAuth 2.1 (add this URL to your bot as a custom connector and press Connect), or Authorization: Bearer <Firebase ID token of an active inventory employee>",
   });
 }
 
-export async function POST(req: NextRequest) {
-  let caller;
+/** OAuth access tokens issued by /api/oauth/token; anything else is treated as a Firebase ID token, as before. */
+async function authenticate(req: NextRequest, origin: string): Promise<McpCaller> {
+  const authorization = req.headers.get("authorization");
+  const token = bearerToken(authorization);
+  if (!isOAuthAccessToken(token)) return authenticateMcpCaller(authorization, adminAuthDeps());
+  let deps;
   try {
-    caller = await authenticateMcpCaller(req.headers.get("authorization"), adminAuthDeps());
+    deps = adminOAuthDeps();
+  } catch (err) {
+    if (isServerConfigError(err)) throw new McpAuthError(503, (err as Error).message);
+    throw err;
+  }
+  return authenticateOAuthCaller(token, origin, deps);
+}
+
+export async function POST(req: NextRequest) {
+  const origin = requestOrigin(req.headers, req.url);
+  let caller: McpCaller;
+  try {
+    caller = await authenticate(req, origin);
   } catch (err) {
     if (err instanceof McpAuthError) {
+      const challenge = bearerChallenge(origin, bearerToken(req.headers.get("authorization")) ? "invalid_token" : undefined);
       return NextResponse.json(
         { error: err.message },
-        { status: err.status, headers: err.status === 401 ? { "WWW-Authenticate": 'Bearer realm="invntori"' } : undefined }
+        { status: err.status, headers: err.status === 401 ? { "WWW-Authenticate": challenge } : undefined }
       );
     }
     console.error("[mcp] authentication failed", err);
@@ -44,7 +64,7 @@ export async function POST(req: NextRequest) {
     caller,
     company: db.collection("companies").doc(caller.companyID),
     auth: getAdminAuth,
-    callFunction: callableInvoker(adminProjectId(), caller.idToken),
+    callFunction: callableInvoker(adminProjectId(), caller.idToken ?? idTokenMinter(caller.uid)),
   };
 
   if (Array.isArray(body)) {

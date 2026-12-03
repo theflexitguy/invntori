@@ -3,11 +3,65 @@
 The MCP endpoint acts as the inventory user who calls it. There is no shared
 API key and no fixed company.
 
-## How a call is authorized
+## Connecting a bot (OAuth)
+
+1. In the bot (Claude, ChatGPT, Cursor, …) add a custom connector with the URL
+   `https://www.invntori.app/api/mcp` and press Connect.
+2. The bot opens `/oauth/authorize`: the Inventory login with a "Sign in to
+   connect your bot" notice. The person signs in with their Inventory email
+   and password.
+3. They see "Connect your bot?" with their name and email, and press Allow
+   (or Cancel, which tells the bot `access_denied` and issues nothing).
+4. The browser returns to the bot, which now calls the MCP as that employee.
+   It refreshes its access token on its own; the person does not sign in again.
+
+What the server implements (MCP authorization spec 2025-06-18 / 2025-11-25):
+
+| Piece | Where |
+| --- | --- |
+| 401 + `WWW-Authenticate: Bearer resource_metadata=…, scope="mcp"` | `POST /api/mcp` |
+| Protected resource metadata (RFC 9728) | `/.well-known/oauth-protected-resource/api/mcp` and `/.well-known/oauth-protected-resource` |
+| Authorization server metadata (RFC 8414) | `/.well-known/oauth-authorization-server` |
+| Dynamic client registration (RFC 7591) | `POST /api/oauth/register` |
+| Authorization code + PKCE S256 only, `resource` (RFC 8707), `state`, `iss` | `GET /oauth/authorize` |
+| Code exchange and refresh | `POST /api/oauth/token` |
+| Revocation (RFC 7009) | `POST /api/oauth/revoke` |
+
+Rules:
+
+- Sign-in uses the Firebase client SDK on a separate in-memory app instance,
+  so it never changes the app session in that browser. The server verifies
+  the ID token (with revocation checking), requires the password to have been
+  entered in the last 15 minutes, and applies the app's check: an Employees
+  record for that uid that is not `isActive: false`.
+- Codes live 5 minutes and work once; replaying one revokes what it issued.
+- Access tokens live 1 hour and are bound to `/api/mcp`. Refresh tokens live
+  30 days and rotate on every use; presenting a used one ends the connection.
+- Every MCP call and refresh re-reads the employee record, so permission
+  changes apply at once, and deactivation, a disabled Firebase account, or
+  revoked Firebase sessions (`revokeRefreshTokens`, password change) end the
+  connection.
+- Codes, tokens and client secrets are stored only as HMAC-SHA256 hashes, and
+  every stored record carries an HMAC seal checked on read. The key is derived
+  from the service account private key, so nothing that can write Firestore
+  can mint or alter a grant. Collections: `mcpOAuthClients`, `mcpOAuthCodes`,
+  `mcpOAuthGrants`, `mcpOAuthAccessTokens`, `mcpOAuthRefreshTokens` (server
+  only; clients should be denied in Firestore rules).
+- The two Cloud Function tools get a short-lived Firebase ID token minted for
+  the caller's uid; the bot's OAuth token is never forwarded.
+- The Connect page cannot be framed and is not cached.
+
+The OAuth server needs `FIREBASE_SERVICE_ACCOUNT_KEY`. Without it, discovery
+still answers, but registration, token, the Connect page and OAuth tokens on
+`/api/mcp` answer `503 server_not_configured`. Rotating the service account
+key disconnects every bot; people connect again the same way.
+
+## How a Firebase ID token call is authorized
 
 1. The client sends `Authorization: Bearer <Firebase ID token>`, obtained by
    signing in to the invntori Firebase project as that user (the same sign-in
-   the web and iOS apps use). Anything else, including the old `x-api-key`
+   the web and iOS apps use). Bearer tokens starting `invntori_at_` take the
+   OAuth path above instead. Anything else, including the old `x-api-key`
    header, gets `401`.
 2. The token is verified with the Firebase Admin SDK, with revocation
    checking. Expired, forged or revoked tokens get `401`.

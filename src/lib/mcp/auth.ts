@@ -7,8 +7,11 @@ export interface McpCaller extends PermissionSubject {
   employeeDocID: string;
   name: string;
   email: string;
-  /** The caller's own Firebase ID token, forwarded to callable functions. */
-  idToken: string;
+  /**
+   * The caller's own Firebase ID token, forwarded to callable functions.
+   * Absent for OAuth (bot) callers, who get one minted for their uid on demand.
+   */
+  idToken?: string;
 }
 
 export class McpAuthError extends Error {
@@ -64,22 +67,30 @@ export async function authenticateMcpCaller(authorization: string | null, deps: 
     if (err instanceof AdminNotConfiguredError) throw new McpAuthError(503, err.message);
     throw new McpAuthError(503, "Could not load the employee record.");
   }
+  return { ...activeCallerFromEmployee(decoded.uid, decoded.email, record), idToken: token };
+}
+
+/**
+ * The caller an employee record describes, or 403 when there is no record or
+ * it is deactivated. Firebase and OAuth callers both go through here, so both
+ * get the same identity and permissions.
+ */
+export function activeCallerFromEmployee(uid: string, fallbackEmail: string | undefined, record: EmployeeRecord | null): McpCaller {
   if (!record) throw new McpAuthError(403, "This account is not an employee of any company.");
   if (record.data.isActive === false) throw new McpAuthError(403, "This account has been deactivated.");
 
   const data = record.data;
   const isAdmin = data.isAdmin === true;
   return {
-    uid: decoded.uid,
+    uid,
     companyID: record.companyID,
     employeeDocID: record.docID,
-    name: typeof data.name === "string" && data.name ? data.name : decoded.email ?? "Unknown User",
-    email: typeof data.email === "string" ? data.email : decoded.email ?? "",
+    name: typeof data.name === "string" && data.name ? data.name : fallbackEmail ?? "Unknown User",
+    email: typeof data.email === "string" ? data.email : fallbackEmail ?? "",
     isAdmin,
     isManager: !isAdmin && data.isManager === true,
     managePermissions: parseManagePermissions(data),
     officeIDs: Array.isArray(data.officeIDs) ? data.officeIDs.filter((v): v is string => typeof v === "string") : [],
-    idToken: token,
   };
 }
 
