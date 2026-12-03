@@ -8,41 +8,57 @@ import {
   PersonIcon, PersonGroupIcon, PeopleIcon, EnvelopeIcon, BuildingIcon,
   FieldsIcon, LinkIcon, SlidersIcon, CheckCircleIcon, CircleIcon,
 } from "@/components/layout/nav";
-import { PERMISSION_KEYS } from "@/lib/permissions";
+import { MANAGE_PERMISSIONS, PERMISSION_GROUPS, can, parseManagePermissions, type PermissionSubject } from "@/lib/permissions";
+import type { EmployeeForm } from "@/lib/employee-records";
 import type { Employee, Office } from "@/lib/types";
 
 const inputCls =
   "flex-1 min-w-0 bg-[#000000] rounded-[8px] px-3 py-2 text-[17px] text-white placeholder-[rgba(235,235,245,0.3)] focus:outline-none focus:ring-1 focus:ring-[#0A84FF]";
 
-/** Modal editor mirroring the native Edit Employee sheet. */
+/**
+ * Add and Edit Employee, mirroring the native sheets. Delete permissions only
+ * appear when editing, as on iOS; the admin toggle and FieldRoutes link are
+ * admin-only.
+ */
 export function EditEmployeeSheet({
+  mode = "edit",
   employee,
   offices,
+  editor,
   onSave,
   onClose,
 }: {
-  employee: Employee;
+  mode?: "add" | "edit";
+  employee?: Employee;
   offices: Office[];
-  onSave: (patch: Partial<Employee>) => Promise<void>;
+  editor: PermissionSubject;
+  onSave: (form: EmployeeForm, password?: string) => Promise<void>;
   onClose: () => void;
 }) {
-  const [name, setName] = useState(employee.name);
-  const [email, setEmail] = useState(employee.email ?? "");
-  const [isAdmin, setIsAdmin] = useState(!!employee.isAdmin);
-  const [isManager, setIsManager] = useState(!!employee.isManager);
-  const [officeIDs, setOfficeIDs] = useState<string[]>(employee.officeIDs ?? []);
+  const isAdd = mode === "add";
+  const canGrantAdmin = can(editor, "employees.grantAdmin");
+  const canLinkFieldRoutes = can(editor, "employees.linkFieldRoutes");
+
+  const [name, setName] = useState(employee?.name ?? "");
+  const [email, setEmail] = useState(employee?.email ?? "");
+  const [password, setPassword] = useState("");
+  const [isAdmin, setIsAdmin] = useState(!!employee?.isAdmin);
+  const [isManager, setIsManager] = useState(!!employee?.isManager);
+  const [officeIDs, setOfficeIDs] = useState<string[]>(employee?.officeIDs ?? []);
   const [frID, setFrID] = useState(
-    employee.fieldroutesEmployeeID != null ? String(employee.fieldroutesEmployeeID) : ""
+    employee?.fieldroutesEmployeeID != null ? String(employee.fieldroutesEmployeeID) : ""
   );
   const [permissions, setPermissions] = useState<Set<string>>(
-    new Set(employee.managePermissions ?? [])
+    new Set(parseManagePermissions(employee))
   );
   const [fields, setFields] = useState<{ key: string; value: string }[]>(
-    Object.entries(employee.customFields ?? {}).map(([key, value]) => ({ key, value }))
+    Object.entries(employee?.customFields ?? {}).map(([key, value]) => ({ key, value }))
   );
   const [saving, setSaving] = useState(false);
   const [resetState, setResetState] = useState<"idle" | "sending" | "sent" | "error">("idle");
   const [error, setError] = useState("");
+
+  const groups = PERMISSION_GROUPS.filter((g) => !(isAdd && g === "Delete Permissions"));
 
   function toggleOffice(id: string) {
     setOfficeIDs((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -57,11 +73,20 @@ export function EditEmployeeSheet({
     });
   }
 
+  function setAdmin(v: boolean) {
+    setIsAdmin(v);
+    if (v) setIsManager(false);
+  }
+
+  function setManager(v: boolean) {
+    setIsManager(v);
+    if (v) setIsAdmin(false);
+  }
+
   async function handleSave() {
-    if (!name.trim()) {
-      setError("Name is required.");
-      return;
-    }
+    if (!name.trim()) return setError("Name is required.");
+    if (isAdd && !email.trim()) return setError("Email is required.");
+    if (isAdd && password.length < 6) return setError("Password must be at least 6 characters.");
     setSaving(true);
     setError("");
     try {
@@ -70,18 +95,21 @@ export function EditEmployeeSheet({
         if (key.trim()) customFields[key.trim()] = value.trim();
       }
       const parsedFr = parseInt(frID, 10);
-      await onSave({
-        name: name.trim(),
-        email: email.trim() || undefined,
-        isAdmin,
-        isManager: isAdmin ? false : isManager,
-        officeIDs,
-        managePermissions: isAdmin ? [] : Array.from(permissions),
-        customFields,
-        fieldroutesEmployeeID: !isNaN(parsedFr) && parsedFr >= 0 ? parsedFr : undefined,
-      });
-    } catch {
-      setError("Failed to save.");
+      await onSave(
+        {
+          name: name.trim(),
+          email: email.trim(),
+          isAdmin,
+          isManager: isAdmin ? false : isManager,
+          officeIDs,
+          managePermissions: Array.from(permissions),
+          customFields,
+          fieldroutesEmployeeID: !isNaN(parsedFr) && parsedFr >= 0 ? parsedFr : null,
+        },
+        isAdd ? password : undefined
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to save.");
     } finally {
       setSaving(false);
     }
@@ -117,7 +145,7 @@ export function EditEmployeeSheet({
         </button>
       </div>
 
-      <h2 className="ios-large-title text-white mb-4">Edit Employee</h2>
+      <h2 className="ios-large-title text-white mb-4">{isAdd ? "Add Employee" : "Edit Employee"}</h2>
 
       <div className="space-y-4">
         <CardSection tone="elevated" Icon={PersonIcon} title="Employee Info">
@@ -139,20 +167,33 @@ export function EditEmployeeSheet({
                 className={inputCls}
               />
             </div>
-            <div className="flex items-center gap-3 pt-1">
-              <PersonGroupIcon className="w-[19px] h-[19px] text-[#BF5AF2] shrink-0" />
-              <span className="text-[17px] text-white flex-1 min-w-0">Admin (Full Access)</span>
-              <Switch checked={isAdmin} onChange={setIsAdmin} label="Admin" />
-            </div>
-            <div className="flex items-center gap-3">
-              <PeopleIcon className="w-[19px] h-[19px] text-[#30D158] shrink-0" />
-              <span className="text-[17px] text-white flex-1 min-w-0">Manager (Custom Access)</span>
-              <Switch
-                checked={isManager && !isAdmin}
-                onChange={setIsManager}
-                label="Manager"
-              />
-            </div>
+            {isAdd && (
+              <div className="flex items-center gap-3">
+                <span className="w-[19px] shrink-0" />
+                <label className="text-[17px] text-white shrink-0">Password:</label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="new-password"
+                  className={inputCls}
+                />
+              </div>
+            )}
+            {canGrantAdmin && (
+              <div className="flex items-center gap-3 pt-1">
+                <PersonGroupIcon className="w-[19px] h-[19px] text-[#BF5AF2] shrink-0" />
+                <span className="text-[17px] text-white flex-1 min-w-0">Admin (Full Access)</span>
+                <Switch checked={isAdmin} onChange={setAdmin} label="Admin" />
+              </div>
+            )}
+            {!isAdmin && (
+              <div className="flex items-center gap-3">
+                <PeopleIcon className="w-[19px] h-[19px] text-[#30D158] shrink-0" />
+                <span className="text-[17px] text-white flex-1 min-w-0">Manager (Custom Access)</span>
+                <Switch checked={isManager} onChange={setManager} label="Manager" />
+              </div>
+            )}
           </div>
         </CardSection>
 
@@ -186,39 +227,48 @@ export function EditEmployeeSheet({
           )}
         </CardSection>
 
-        <CardSection tone="elevated" Icon={LinkIcon} title="FieldRoutes Integration">
-          <div className="flex items-center gap-3">
-            <span className="text-[17px] text-[rgba(235,235,245,0.6)] shrink-0">#</span>
-            <label className="text-[17px] text-[rgba(235,235,245,0.6)] shrink-0">Employee ID:</label>
-            <input
-              value={frID}
-              onChange={(e) => setFrID(e.target.value)}
-              inputMode="numeric"
-              placeholder="—"
-              className={inputCls}
-            />
-          </div>
-          <p className="text-[13px] text-[rgba(235,235,245,0.6)] mt-2 leading-snug">
-            Links this employee to their FieldRoutes account for inventory auditing.
-          </p>
-        </CardSection>
+        {canLinkFieldRoutes && (
+          <CardSection tone="elevated" Icon={LinkIcon} title="FieldRoutes Integration">
+            <div className="flex items-center gap-3">
+              <span className="text-[17px] text-[rgba(235,235,245,0.6)] shrink-0">#</span>
+              <label className="text-[17px] text-[rgba(235,235,245,0.6)] shrink-0">Employee ID:</label>
+              <input
+                value={frID}
+                onChange={(e) => setFrID(e.target.value)}
+                inputMode="numeric"
+                placeholder="—"
+                className={inputCls}
+              />
+            </div>
+            <p className="text-[13px] text-[rgba(235,235,245,0.6)] mt-2 leading-snug">
+              Links this employee to their FieldRoutes account for inventory auditing.
+            </p>
+          </CardSection>
+        )}
 
         {!isAdmin && isManager && (
           <CardSection tone="elevated" Icon={SlidersIcon} title="Manager Permissions">
-            <div className="space-y-1">
-              {PERMISSION_KEYS.map((p) => (
-                <button
-                  key={p.key}
-                  onClick={() => togglePermission(p.key)}
-                  className="w-full flex items-center gap-3 py-2 text-left"
-                >
-                  <span className="flex-1 min-w-0 text-[17px] text-white">{p.label}</span>
-                  {permissions.has(p.key) ? (
-                    <CheckCircleIcon className="w-[22px] h-[22px] text-[#0A84FF] shrink-0" />
-                  ) : (
-                    <CircleIcon className="w-[22px] h-[22px] text-[rgba(235,235,245,0.3)] shrink-0" />
-                  )}
-                </button>
+            <div className="space-y-4">
+              {groups.map((group) => (
+                <div key={group}>
+                  <p className="text-[13px] font-semibold uppercase tracking-wide text-[rgba(235,235,245,0.6)] mb-1">
+                    {group}
+                  </p>
+                  {MANAGE_PERMISSIONS.filter((p) => p.group === group).map((p) => (
+                    <button
+                      key={p.key}
+                      onClick={() => togglePermission(p.key)}
+                      className="w-full flex items-center gap-3 py-2 text-left"
+                    >
+                      <span className="flex-1 min-w-0 text-[17px] text-white">{p.label}</span>
+                      {permissions.has(p.key) ? (
+                        <CheckCircleIcon className="w-[22px] h-[22px] text-[#0A84FF] shrink-0" />
+                      ) : (
+                        <CircleIcon className="w-[22px] h-[22px] text-[rgba(235,235,245,0.3)] shrink-0" />
+                      )}
+                    </button>
+                  ))}
+                </div>
               ))}
             </div>
           </CardSection>
@@ -278,19 +328,21 @@ export function EditEmployeeSheet({
 
         {error && <p className="text-[#FF453A] text-[15px]">{error}</p>}
 
-        <button
-          onClick={handleResetPassword}
-          disabled={!email.trim() || resetState === "sending" || resetState === "sent"}
-          className="text-[17px] text-[#FF453A] py-2 disabled:opacity-50"
-        >
-          {resetState === "sent"
-            ? "Password reset email sent"
-            : resetState === "sending"
-              ? "Sending…"
-              : resetState === "error"
-                ? "Couldn't send — try again"
-                : "Reset Password"}
-        </button>
+        {!isAdd && (
+          <button
+            onClick={handleResetPassword}
+            disabled={!email.trim() || resetState === "sending" || resetState === "sent"}
+            className="text-[17px] text-[#FF453A] py-2 disabled:opacity-50"
+          >
+            {resetState === "sent"
+              ? "Password reset email sent"
+              : resetState === "sending"
+                ? "Sending…"
+                : resetState === "error"
+                  ? "Couldn't send — try again"
+                  : "Reset Password"}
+          </button>
+        )}
       </div>
     </Sheet>
   );

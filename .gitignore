@@ -2,6 +2,16 @@
 node_modules/
 .next/
 out/
+.env
 .env.local
+.env*.local
 *.tsbuildinfo
 next-env.d.ts
+
+# Credentials must never be committed
+serviceAccountKey*.json
+*-firebase-adminsdk-*.json
+GoogleService-Info.plist
+*.pem
+*.p8
+*.p12

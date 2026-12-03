@@ -1,4 +1,5 @@
 import type { Timestamp } from "firebase/firestore";
+import type { EmployeeSession } from "@/lib/employee-records";
 
 // ── Inventory ──────────────────────────────────────────────────────────────
 export interface FirestoreInventoryItem {
@@ -30,8 +31,8 @@ export interface Product {
   reorderThreshold?: number;
   unitCost?: number;
   isRetired?: boolean;
-  /** Links the product to a FieldRoutes chemical for inventory auditing. */
-  fieldroutesChemicalID?: number;
+  /** Links the product to a FieldRoutes chemical for inventory auditing; null clears it on save. */
+  fieldroutesChemicalID?: number | null;
   mixRate?: string;
   applicationAreas?: string[];
   targetPests?: string[];
@@ -241,16 +242,13 @@ export interface InventoryRequest {
   completedBy?: string;
   completedByName?: string;
   notes?: string;
+  inventoryPreDeducted?: boolean;
 }
 
 // ── Auth context ───────────────────────────────────────────────────────────
-export interface AppUser {
-  uid: string;
-  email: string | null;
+export interface AppUser extends EmployeeSession {
   displayName: string | null;
   companyID: string;
-  isAdmin: boolean;
-  isManager: boolean;
-  managePermissions: string[];
-  officeIDs: string[];
+  /** Usually the uid; older records use an auto ID with a `uid` field. */
+  employeeDocID: string;
 }

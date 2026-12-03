@@ -4,8 +4,10 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import { signInWithEmailAndPassword } from "firebase/auth";
-import { collection, getDocs, query, where } from "firebase/firestore";
-import { auth, db } from "@/lib/firebase";
+import { auth } from "@/lib/firebase";
+import { findEmployeeRecord } from "@/lib/employee-lookup";
+import { sessionFromEmployee } from "@/lib/employee-records";
+import { homeRouteFor } from "@/lib/menus";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -23,33 +25,24 @@ export default function LoginPage() {
       const cred = await signInWithEmailAndPassword(auth, email, password);
       const uid = cred.user.uid;
 
-      // Find the company this user belongs to
-      const companiesSnap = await getDocs(collection(db, "companies"));
-      let foundCompanyID = "";
-
-      for (const companyDoc of companiesSnap.docs) {
-        const employeeSnap = await getDocs(
-          query(
-            collection(db, "companies", companyDoc.id, "Employees"),
-            where("__name__", "==", uid)
-          )
-        );
-        if (!employeeSnap.empty) {
-          foundCompanyID = companyDoc.id;
-          break;
-        }
-      }
-
-      if (!foundCompanyID) {
+      const record = await findEmployeeRecord(uid, localStorage.getItem("companyID"));
+      if (!record) {
         setError("Account not found in any company. Contact your administrator.");
         await auth.signOut();
         setLoading(false);
         return;
       }
+      const session = sessionFromEmployee(uid, record.data, cred.user);
+      if (!session.isActive) {
+        setError("This account has been deactivated. Contact your administrator.");
+        await auth.signOut();
+        setLoading(false);
+        return;
+      }
 
-      localStorage.setItem("companyID", foundCompanyID);
+      localStorage.setItem("companyID", (record.data.companyID as string | undefined) || record.companyID);
       setLoading(false);
-      router.replace("/dashboard");
+      router.replace(homeRouteFor(session));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Login failed";
       if (msg.includes("invalid-credential") || msg.includes("wrong-password")) {

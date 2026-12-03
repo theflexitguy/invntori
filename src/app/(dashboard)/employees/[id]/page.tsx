@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState, use, useCallback } from "react";
-import { doc, getDoc, collection, getDocs, updateDoc, deleteField } from "firebase/firestore";
+import { doc, getDoc, collection, getDocs, updateDoc, deleteDoc, deleteField } from "firebase/firestore";
+import { useRouter } from "next/navigation";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Spinner } from "@/components/ui/Spinner";
@@ -11,13 +12,16 @@ import {
   SlidersIcon,
 } from "@/components/layout/nav";
 import { EditEmployeeSheet } from "./EditEmployeeSheet";
-import { PERMISSION_KEYS } from "@/lib/permissions";
+import { MANAGE_PERMISSIONS, can, canModifyEmployee, parseManagePermissions } from "@/lib/permissions";
+import { employeeUpdate, type EmployeeForm } from "@/lib/employee-records";
 import type { Employee, Office } from "@/lib/types";
 
 
 export default function EmployeeDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const { user } = useAuth();
+  const router = useRouter();
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [employee, setEmployee] = useState<Employee | null>(null);
   const [offices, setOffices] = useState<Office[]>([]);
   const [loading, setLoading] = useState(true);
@@ -60,14 +64,26 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
     }
   }
 
-  async function saveEdit(patch: Partial<Employee>) {
+  async function saveEdit(form: EmployeeForm) {
     if (!user?.companyID || !employee?.id) return;
-    const payload: Record<string, unknown> = { ...patch };
-    // Firestore rejects `undefined`; clear the field instead.
-    if (patch.fieldroutesEmployeeID === undefined) payload.fieldroutesEmployeeID = deleteField();
+    const { data, remove } = employeeUpdate(form, user, employee);
+    const payload: Record<string, unknown> = { ...data };
+    for (const field of remove) payload[field] = deleteField();
     await updateDoc(doc(db, "companies", user.companyID, "Employees", employee.id), payload);
-    setEmployee((prev) => (prev ? { ...prev, ...patch } : prev));
+    await load();
     setShowEdit(false);
+  }
+
+  async function handleDelete() {
+    if (!user?.companyID || !employee?.id) return;
+    setActing(true);
+    try {
+      await deleteDoc(doc(db, "companies", user.companyID, "Employees", employee.id));
+      router.replace("/employees");
+    } catch {
+      setError("Failed to delete employee.");
+      setActing(false);
+    }
   }
 
   if (loading) {
@@ -83,24 +99,25 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
 
   const isActive = employee.isActive !== false;
   const assigned = offices.filter((o) => employee.officeIDs?.includes(o.id!));
-  const grantedPermissions = PERMISSION_KEYS.filter((p) =>
-    employee.managePermissions?.includes(p.key)
-  );
+  const granted = new Set(parseManagePermissions(employee));
+  const grantedPermissions = MANAGE_PERMISSIONS.filter((p) => granted.has(p.key));
   const customFields = Object.entries(employee.customFields ?? {});
+  const canModify = !!user && canModifyEmployee(user, employee);
+  const isSelf = employee.id === user?.employeeDocID;
 
   return (
     <div className="px-4 sm:px-6 xl:px-8 pt-1 pb-6 w-full">
       <LargeTitle title="Employee Details" />
 
-      {user?.isAdmin && (
-        <div className="grid grid-cols-2 gap-3 mb-5">
+      {canModify && (
+        <div className={`grid ${isSelf ? "grid-cols-1" : "grid-cols-2"} gap-3 mb-5`}>
           <button
             onClick={() => setShowEdit(true)}
             className="py-3 rounded-[12px] text-[17px] font-medium bg-[#0A84FF]/15 text-[#0A84FF] active:bg-[#0A84FF]/25 transition-colors"
           >
             Edit
           </button>
-          <button
+          {!isSelf && <button
             onClick={toggleActive}
             disabled={acting}
             className={`py-3 rounded-[12px] text-[17px] font-medium transition-colors disabled:opacity-50 ${
@@ -110,11 +127,40 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
             }`}
           >
             {acting ? "…" : isActive ? "Deactivate" : "Reactivate"}
-          </button>
+          </button>}
         </div>
       )}
 
       {error && <p className="text-[#FF453A] text-[15px] mb-4">{error}</p>}
+
+      {canModify && can(user, "employees.delete") && !isSelf && (
+        <div className="mb-5">
+          {confirmDelete ? (
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                onClick={() => setConfirmDelete(false)}
+                className="py-3 rounded-[12px] text-[17px] font-medium bg-[#1C1C1E] text-white"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleDelete}
+                disabled={acting}
+                className="py-3 rounded-[12px] text-[17px] font-semibold bg-[#FF453A] text-white disabled:opacity-50"
+              >
+                Delete Employee
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => setConfirmDelete(true)}
+              className="w-full py-3 rounded-[12px] text-[17px] font-medium bg-[#FF453A]/15 text-[#FF453A]"
+            >
+              Delete
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="space-y-4">
         <CardSection Icon={PersonIcon} title="Employee Info">
@@ -135,13 +181,13 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
             Icon={PersonGroupIcon}
             iconClass="text-[#BF5AF2]"
             label="Admin"
-            trailing={<Switch checked={!!employee.isAdmin} onChange={() => setShowEdit(true)} label="Admin" />}
+            trailing={<Switch checked={!!employee.isAdmin} onChange={() => canModify && setShowEdit(true)} label="Admin" />}
           />
           <InfoRow
             Icon={PeopleIcon}
             iconClass="text-[#30D158]"
             label="Manager"
-            trailing={<Switch checked={!!employee.isManager} onChange={() => setShowEdit(true)} label="Manager" />}
+            trailing={<Switch checked={!!employee.isManager} onChange={() => canModify && setShowEdit(true)} label="Manager" />}
           />
         </CardSection>
 
@@ -206,10 +252,11 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
         </CardSection>
       </div>
 
-      {showEdit && (
+      {showEdit && canModify && (
         <EditEmployeeSheet
           employee={employee}
           offices={offices}
+          editor={user!}
           onSave={saveEdit}
           onClose={() => setShowEdit(false)}
         />

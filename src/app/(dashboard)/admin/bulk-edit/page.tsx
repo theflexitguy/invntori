@@ -6,11 +6,12 @@ import {
   getDocs,
   doc,
   writeBatch,
-  addDoc,
   serverTimestamp,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can, canSeeWarehouse } from "@/lib/permissions";
+import { applyBulkAction, planBulkEdit, type BulkAction } from "@/lib/inventory-logic";
 import { Spinner } from "@/components/ui/Spinner";
 import { useRouter } from "next/navigation";
 import { NavBarRight } from "@/components/layout/NavBarSlot";
@@ -27,7 +28,7 @@ import type { Warehouse, FirestoreInventoryItem } from "@/lib/types";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type AdjustAction = "Add" | "Subtract" | "Set";
+type AdjustAction = BulkAction;
 
 const ACTIONS: { value: AdjustAction; label: string }[] = [
   { value: "Add", label: "Add" },
@@ -47,28 +48,22 @@ interface ItemRow {
 }
 
 interface PendingChange {
-  productID?: string;
   name: string;
   unit: string;
+  category: string;
   originalQuantity: number;
+  amount: number;
   newQuantity: number;
-  changeAmount: number;
   action: AdjustAction;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function computeNewQty(current: number, inputValue: string, action: AdjustAction): number | null {
-  const v = parseFloat(inputValue);
-  if (isNaN(v) || v < 0) return null;
-  switch (action) {
-    case "Add":
-      return current + v;
-    case "Subtract":
-      return Math.max(0, current - v);
-    case "Set":
-      return v;
-  }
+/** Whole, non-negative amounts only; the result is not clamped, as in iOS. */
+function parseAmount(inputValue: string): number | null {
+  const v = Number(inputValue.trim());
+  if (!Number.isInteger(v) || v < 0) return null;
+  return v;
 }
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
@@ -88,16 +83,14 @@ export default function BulkEditPage() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Admin guard
-  useEffect(() => {
-    if (user && !user.isAdmin) {
-      router.replace("/dashboard");
-    }
-  }, [user, router]);
+  const allowed = can(user, "inventory.bulkEdit");
 
-  // Load warehouses
   useEffect(() => {
-    if (!user?.companyID || !user.isAdmin) return;
+    if (user && !allowed) router.replace("/inventory");
+  }, [user, allowed, router]);
+
+  useEffect(() => {
+    if (!user?.companyID || !allowed) return;
     loadWarehouses();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user]);
@@ -106,6 +99,7 @@ export default function BulkEditPage() {
     if (!user?.companyID) return;
     const snap = await getDocs(collection(db, "companies", user.companyID, "warehouses"));
     const whs: Warehouse[] = snap.docs
+      .filter((d) => canSeeWarehouse(user, { officeID: d.data().officeID }))
       .map((d) => ({ id: d.id, name: d.data().name as string }))
       .sort((a, b) => a.name.localeCompare(b.name));
     setWarehouses(whs);
@@ -165,16 +159,17 @@ export default function BulkEditPage() {
     const map = new Map<string, PendingChange>();
     for (const row of rows) {
       if (row.inputValue.trim() === "") continue;
-      const newQty = computeNewQty(row.currentQty, row.inputValue, row.action);
-      if (newQty === null) continue;
+      const amount = parseAmount(row.inputValue);
+      if (amount === null) continue;
+      const newQty = applyBulkAction(row.currentQty, row.action, amount);
       if (newQty === row.currentQty) continue;
       map.set(row.id, {
-        productID: row.productID,
         name: row.name,
         unit: row.unit,
+        category: row.category,
         originalQuantity: row.currentQty,
+        amount,
         newQuantity: newQty,
-        changeAmount: Math.abs(newQty - row.currentQty),
         action: row.action,
       });
     }
@@ -201,50 +196,35 @@ export default function BulkEditPage() {
     const warehouseName = selectedWarehouse?.name ?? selectedWarehouseID;
 
     try {
+      const plan = planBulkEdit(
+        [...pendingChanges].map(([productID, c]) => ({
+          productID,
+          name: c.name,
+          unit: c.unit,
+          category: c.category,
+          originalQuantity: c.originalQuantity,
+          action: c.action,
+          amount: c.amount,
+        }))
+      );
       const batch = writeBatch(db);
-
-      for (const [itemID, change] of pendingChanges) {
-        const itemRef = doc(db, "companies", cid, "warehouses", selectedWarehouseID, "inventory", itemID);
-        batch.update(itemRef, { quantity: change.newQuantity });
+      for (const w of plan.writes) {
+        batch.set(doc(db, "companies", cid, "warehouses", selectedWarehouseID, "inventory", w.productID), w.data, { merge: true });
       }
-
-      await batch.commit();
-
-      // Audit log, exactly as the native app records it
-      const changesRecord: Record<
-        string,
-        {
-          productID?: string;
-          name: string;
-          unit: string;
-          originalQuantity: number;
-          newQuantity: number;
-          changeAmount: number;
-          action: string;
-        }
-      > = {};
-      for (const [itemID, change] of pendingChanges) {
-        changesRecord[itemID] = {
-          ...(change.productID ? { productID: change.productID } : {}),
-          name: change.name,
-          unit: change.unit,
-          originalQuantity: change.originalQuantity,
-          newQuantity: change.newQuantity,
-          changeAmount: change.changeAmount,
-          action: change.action,
-        };
-      }
-
-      await addDoc(collection(db, "companies", cid, "bulkInventoryEdits"), {
+      const actorName = user.name || user.displayName || user.email || "Unknown";
+      batch.set(doc(collection(db, "companies", cid, "bulkInventoryEdits")), {
         createdAt: serverTimestamp(),
         createdByUID: user.uid,
-        createdByName: user.displayName ?? user.email ?? "",
+        createdByName: actorName,
         warehouseID: selectedWarehouseID,
         warehouseName,
         companyID: cid,
         notes: notes.trim(),
-        changes: changesRecord,
+        submittedBy: user.uid,
+        submittedByName: actorName,
+        changes: plan.changes,
       });
+      await batch.commit();
 
       const applied = pendingChanges.size;
       setRows((prev) =>
@@ -264,7 +244,7 @@ export default function BulkEditPage() {
     }
   }
 
-  if (!user?.isAdmin) return null;
+  if (!allowed) return null;
 
   return (
     <div className="px-4 sm:px-6 xl:px-8 pt-1 pb-6 w-full">

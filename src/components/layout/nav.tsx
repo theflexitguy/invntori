@@ -1,4 +1,6 @@
 import type { ComponentType } from "react";
+import { adminMenuFor, mainTabsFor, manageMenuFor, type MainTab } from "@/lib/menus";
+import type { PermissionSubject } from "@/lib/permissions";
 
 type IconProps = { className?: string };
 
@@ -380,6 +382,15 @@ export function UpDownChevronIcon({ className = "w-4 h-4" }: IconProps) {
   );
 }
 
+/** square.and.arrow.up */
+export function UploadIcon({ className = "w-5 h-5" }: IconProps) {
+  return (
+    <svg className={className} {...stroke}>
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.75} d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
+    </svg>
+  );
+}
+
 /** person.crop.circle.badge.plus */
 export function PersonBadgePlusIcon({ className = "w-5 h-5" }: IconProps) {
   return (
@@ -479,79 +490,73 @@ export interface NavEntry {
   href: string;
   label: string;
   Icon: ComponentType<IconProps>;
-  /** Only shown to admins */
-  adminOnly?: boolean;
 }
 
-export const mainNav: NavEntry[] = [
-  { href: "/dashboard", label: "Dashboard", Icon: ChartBarIcon },
-  { href: "/inventory", label: "Inventory", Icon: BoxIcon },
-  { href: "/equipment", label: "Equipment", Icon: ToolsIcon },
-  { href: "/requests", label: "My Requests", Icon: RequestsIcon },
-];
+const TAB_ENTRIES: Record<MainTab, NavEntry> = {
+  dashboard: { href: "/dashboard", label: "Dashboard", Icon: ChartBarIcon },
+  inventory: { href: "/inventory", label: "Inventory", Icon: BoxIcon },
+  equipment: { href: "/equipment", label: "Equipment", Icon: ToolsIcon },
+  requests: { href: "/requests", label: "My Requests", Icon: RequestsIcon },
+  manage: { href: "/manage", label: "Manage", Icon: SlidersIcon },
+  admin: { href: "/admin", label: "Admin", Icon: AdminIcon },
+  account: { href: "/account", label: "Account", Icon: PersonCircleIcon },
+};
 
-/**
- * Bottom tab bar, matching the native app: four shared destinations plus
- * Admin. Non-admins get Account in that slot so sign-out is always reachable.
- */
-export function tabsFor(isAdmin: boolean): NavEntry[] {
-  return [
-    ...mainNav,
-    isAdmin
-      ? { href: "/admin", label: "Admin", Icon: AdminIcon }
-      : { href: "/account", label: "Account", Icon: AdminIcon },
-  ];
+/** Tab bar entries for this user, in iOS ContentView order. */
+export function tabsFor(subject: PermissionSubject): NavEntry[] {
+  return mainTabsFor(subject).map((t) => TAB_ENTRIES[t]);
 }
 
-export interface AdminItem {
-  href: string;
+const MENU_ICONS: Record<string, ComponentType<IconProps>> = {
+  "/dashboard": ChartBarIcon,
+  "/employees": PeopleIcon,
+  "/admin/offices": BuildingIcon,
+  "/admin/categories": GridIcon,
+  "/admin/unit-types": RulerIcon,
+  "/admin/detail-fields": FieldsIcon,
+  "/admin/warehouses": WarehouseIcon,
+  "/admin/products": BoxIcon,
+  "/admin/bulk-edit": PencilIcon,
+  "/admin/requests": InboxIcon,
+  "/orders/new": PlusCircleIcon,
+  "/orders/receive": ArchiveBoxIcon,
+  "/orders": CartIcon,
+  "/equipment": ToolsIcon,
+  "/admin/equipment-repairs": ToolsIcon,
+  "/fleet": CarIcon,
+  "/admin/request-history": ClockIcon,
+  "/admin/bulk-edit-history": PencilSquareIcon,
+  "/admin/inventory-events": ChartLineIcon,
+  "/admin/valuation": DollarChartIcon,
+  "/admin/fieldroutes/audit": DocIcon,
+  "/admin/fieldroutes/sync": SyncIcon,
+  "/admin/fieldroutes/chemicals": LinkIcon,
+  "/settings/notifications": InboxIcon,
+  "/admin/settings": GearIcon,
+  "/admin/bulk-upload": UploadIcon,
+};
+
+export interface MenuSection {
   label: string;
-  Icon: ComponentType<IconProps>;
+  items: NavEntry[];
 }
 
-/** Grouped exactly like the native Admin tab. */
-export const adminSections: { label: string; items: AdminItem[] }[] = [
-  {
-    label: "Admin Actions",
-    items: [
-      { href: "/employees", label: "Manage Employees", Icon: PeopleIcon },
-      { href: "/admin/offices", label: "Manage Offices", Icon: BuildingIcon },
-      { href: "/admin/categories", label: "Manage Categories", Icon: GridIcon },
-      { href: "/admin/unit-types", label: "Manage Unit Types", Icon: RulerIcon },
-      { href: "/admin/detail-fields", label: "Manage Product Detail Fields", Icon: FieldsIcon },
-      { href: "/admin/warehouses", label: "Manage Warehouses", Icon: WarehouseIcon },
-      { href: "/admin/products", label: "Manage Products", Icon: BoxIcon },
-    ],
-  },
-  {
-    label: "Inventory Actions",
-    items: [
-      { href: "/admin/bulk-edit", label: "Manual Inventory Adjustment", Icon: PencilIcon },
-      { href: "/admin/requests", label: "View Pending Requests", Icon: InboxIcon },
-    ],
-  },
-  {
-    label: "Purchase Orders",
-    items: [{ href: "/orders", label: "Purchase Orders", Icon: CartIcon }],
-  },
-  {
-    label: "Equipment & Fleet",
-    items: [
-      { href: "/fleet", label: "Fleet Management", Icon: CarIcon },
-      { href: "/admin/equipment-repairs", label: "Equipment Repairs", Icon: ToolsIcon },
-    ],
-  },
-  {
-    label: "Reports",
-    items: [{ href: "/admin/valuation", label: "Inventory Valuation", Icon: DollarChartIcon }],
-  },
-  {
-    label: "Company",
-    items: [{ href: "/admin/settings", label: "Company Settings", Icon: GearIcon }],
-  },
-];
+function withIcons(sections: { label: string; items: { href: string; label: string }[] }[]): MenuSection[] {
+  return sections.map((s) => ({
+    label: s.label,
+    items: s.items.map((i) => ({ href: i.href, label: i.label, Icon: MENU_ICONS[i.href] ?? GearIcon })),
+  }));
+}
 
-export const ADMIN_PATHS = ["/employees", "/orders", "/fleet", "/admin"];
+/** The Admin tab's sections, grouped exactly like iOS. Empty for non-admins. */
+export function adminSectionsFor(subject: PermissionSubject): MenuSection[] {
+  return withIcons(adminMenuFor(subject));
+}
+
+/** The Manage tab's sections, filtered to the manager's permissions. */
+export function manageSectionsFor(subject: PermissionSubject): MenuSection[] {
+  return withIcons(manageMenuFor(subject));
+}
 
 export function isActivePath(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(href + "/");
@@ -564,8 +569,11 @@ const TITLES: [string, string][] = [
   ["/requests", "My Requests"],
   ["/chat", "Ask invntori"],
   ["/account", "Account"],
+  ["/manage", "Manage"],
+  ["/settings/notifications", "Notification Settings"],
   ["/employees", "Employees"],
-  ["/orders/new", "Log Purchase Order"],
+  ["/orders/new", "Create Purchase Order"],
+  ["/orders/receive", "Receive Purchase Orders"],
   ["/orders", "Purchase Orders"],
   ["/fleet", "Fleet"],
   ["/admin/offices", "Offices"],
@@ -576,9 +584,16 @@ const TITLES: [string, string][] = [
   ["/admin/products", "Products"],
   ["/admin/detail-fields", "Detail Fields"],
   ["/admin/requests", "Pending Requests"],
+  ["/admin/bulk-upload", "Bulk Upload"],
+  ["/admin/bulk-edit-history", "Manual Adjustment History"],
   ["/admin/bulk-edit", "Bulk Inventory Edit"],
   ["/admin/equipment-repairs", "Equipment Repairs"],
+  ["/admin/request-history", "Request History"],
+  ["/admin/inventory-events", "All Inventory History"],
   ["/admin/valuation", "Inventory Valuation"],
+  ["/admin/fieldroutes/audit", "Inventory Audit"],
+  ["/admin/fieldroutes/sync", "Sync Status"],
+  ["/admin/fieldroutes/chemicals", "Link Chemicals"],
   ["/admin", "Admin"],
 ];
 
@@ -594,6 +609,7 @@ const ROOT_ROUTES = new Set([
   "/inventory",
   "/equipment",
   "/requests",
+  "/manage",
   "/admin",
   "/account",
   "/chat",

@@ -6,13 +6,16 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "next": "latest",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "firebase": "^11.10.0",
+    "firebase-admin": "^13.0.0",
     "clsx": "^2.1.1"
   },
   "devDependencies": {
@@ -24,6 +27,7 @@
     "@tailwindcss/postcss": "^4.0.0",
     "postcss": "^8",
     "eslint": "^9",
-    "eslint-config-next": "latest"
+    "eslint-config-next": "latest",
+    "vitest": "^3.2.0"
   }
 }

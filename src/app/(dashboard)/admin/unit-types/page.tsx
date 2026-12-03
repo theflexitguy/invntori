@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { can } from "@/lib/permissions";
 import { Spinner } from "@/components/ui/Spinner";
 import Link from "next/link";
 import type { UnitType } from "@/lib/types";
@@ -100,7 +101,7 @@ export default function UnitTypesPage() {
           <h1 className="ios-large-title text-white">Unit Types</h1>
           <p className="text-[rgba(235,235,245,0.6)] mt-1 text-[15px]">{unitTypes.length} units</p>
         </div>
-        {user?.isAdmin && (
+        {can(user, "unitTypes.manage") && (
           <button onClick={openAdd} className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 rounded-xl sm:rounded-lg text-sm font-medium bg-[#0A84FF]/15 text-[#0A84FF] border border-[#0A84FF]/20 hover:bg-[#0A84FF]/25 transition-colors whitespace-nowrap">
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" /></svg>
             Add Unit Type
@@ -116,7 +117,7 @@ export default function UnitTypesPage() {
             {unitTypes.map((ut) => (
               <div key={ut.id} className="flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5">
                 <p className="text-sm font-medium text-white">{ut.unitname}</p>
-                {user?.isAdmin && (
+                {can(user, "unitTypes.manage") && (
                   <div className="flex items-center gap-1">
                     <button onClick={() => openEdit(ut)} className="px-3 py-2 text-xs rounded-lg text-gray-400 hover:text-white hover:bg-white/5 active:bg-white/10 transition-colors">Edit</button>
                     <button onClick={() => setConfirmDelete(ut)} className="px-3 py-2 text-xs rounded-lg text-red-400 hover:bg-red-400/10 active:bg-red-400/20 transition-colors">Delete</button>

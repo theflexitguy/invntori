@@ -47,6 +47,7 @@ export function ProductFormSheet({
   categories,
   stock,
   canDelete,
+  canLinkChemical,
   deleting,
   onDelete,
   onSave,
@@ -57,6 +58,8 @@ export function ProductFormSheet({
   categories: string[];
   stock: { warehouse: string; qty: number }[];
   canDelete: boolean;
+  /** iOS shows the FieldRoutes link to admins only. */
+  canLinkChemical: boolean;
   deleting: boolean;
   onDelete: () => void;
   onSave: (data: Omit<Product, "id">) => Promise<void>;
@@ -109,8 +112,11 @@ export function ProductFormSheet({
       const cost = parseFloat(unitCost);
       if (!isNaN(cost) && cost >= 0) data.unitCost = cost;
 
-      const chem = parseInt(chemID, 10);
-      if (!isNaN(chem) && chem >= 0) data.fieldroutesChemicalID = chem;
+      if (canLinkChemical) {
+        const chem = parseInt(chemID, 10);
+        if (!isNaN(chem) && chem >= 0) data.fieldroutesChemicalID = chem;
+        else if (!chemID.trim()) data.fieldroutesChemicalID = null;
+      }
 
       if (mixRate.trim()) data.mixRate = mixRate.trim();
       data.applicationAreas = areas;
@@ -208,18 +214,20 @@ export function ProductFormSheet({
               />
             </Field>
 
-            <Field
-              label="FieldRoutes Chemical ID"
-              hint="Links this product to a FieldRoutes chemical for inventory auditing."
-            >
-              <input
-                value={chemID}
-                onChange={(e) => setChemID(e.target.value)}
-                inputMode="numeric"
-                className={fieldElevatedCls}
-                placeholder="Enter FieldRoutes ID"
-              />
-            </Field>
+            {canLinkChemical && (
+              <Field
+                label="FieldRoutes Chemical ID"
+                hint="Links this product to a FieldRoutes chemical for inventory auditing."
+              >
+                <input
+                  value={chemID}
+                  onChange={(e) => setChemID(e.target.value)}
+                  inputMode="numeric"
+                  className={fieldElevatedCls}
+                  placeholder="Enter FieldRoutes ID"
+                />
+              </Field>
+            )}
 
             <div className="flex items-center justify-between gap-3 pt-1">
               <span className="flex items-center gap-2 min-w-0">

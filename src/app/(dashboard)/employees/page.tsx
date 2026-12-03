@@ -1,23 +1,27 @@
 "use client";
 
 import { useEffect, useState, useMemo } from "react";
-import { collection, getDocs } from "firebase/firestore";
+import { collection, doc, getDocs, setDoc, Timestamp } from "firebase/firestore";
 import Link from "next/link";
-import { db } from "@/lib/firebase";
+import { db, createEmployeeAuthUser } from "@/lib/firebase";
+import { newEmployeeDoc, type EmployeeForm } from "@/lib/employee-records";
+import { EditEmployeeSheet } from "./[id]/EditEmployeeSheet";
 import { useAuth } from "@/context/AuthContext";
 import { Spinner } from "@/components/ui/Spinner";
-import { SearchField, SectionHeader } from "@/components/ui/ios";
+import { BigButton, SearchField, SectionHeader } from "@/components/ui/ios";
 import { NavBarTitle } from "@/components/layout/NavBarSlot";
 import {
   ChevronRightIcon, PersonIcon, PersonGroupIcon, PeopleIcon,
 } from "@/components/layout/nav";
-import type { Employee } from "@/lib/types";
+import type { Employee, Office } from "@/lib/types";
 
 export default function EmployeesPage() {
   const { user } = useAuth();
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
+  const [offices, setOffices] = useState<Office[]>([]);
+  const [showAdd, setShowAdd] = useState(false);
 
   useEffect(() => {
     if (!user?.companyID) return;
@@ -27,13 +31,29 @@ export default function EmployeesPage() {
 
   async function load() {
     if (!user?.companyID) return;
-    const snap = await getDocs(collection(db, "companies", user.companyID, "Employees"));
+    const [snap, officeSnap] = await Promise.all([
+      getDocs(collection(db, "companies", user.companyID, "Employees")),
+      getDocs(collection(db, "companies", user.companyID, "offices")),
+    ]);
+    setOffices(officeSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Office, "id">) })));
     setEmployees(
       snap.docs
         .map((d) => ({ id: d.id, ...(d.data() as Omit<Employee, "id">) }))
         .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
     );
     setLoading(false);
+  }
+
+  async function addEmployee(form: EmployeeForm, password?: string) {
+    if (!user?.companyID || !password) return;
+    const uid = await createEmployeeAuthUser(form.email.trim().toLowerCase(), password);
+    await setDoc(
+      doc(db, "companies", user.companyID, "Employees", uid),
+      newEmployeeDoc(form, user, { uid, companyID: user.companyID })
+    );
+    await setDoc(doc(db, "userCompanyIndex", uid), { companyID: user.companyID, updatedAt: Timestamp.now() }, { merge: true });
+    setShowAdd(false);
+    await load();
   }
 
   const { active, inactive } = useMemo(() => {
@@ -57,7 +77,8 @@ export default function EmployeesPage() {
         <h1 className="text-[17px] font-semibold text-white truncate">Manage Employees</h1>
       </NavBarTitle>
 
-      <div className="mb-4 mt-1">
+      <div className="mb-4 mt-1 space-y-3">
+        <BigButton onClick={() => setShowAdd(true)}>Add New Employee</BigButton>
         <SearchField value={search} onChange={setSearch} placeholder="Search..." />
       </div>
 
@@ -66,6 +87,16 @@ export default function EmployeesPage() {
         <div className="mt-7">
           <EmployeeSection title="Inactive" employees={inactive} />
         </div>
+      )}
+
+      {showAdd && user && (
+        <EditEmployeeSheet
+          mode="add"
+          offices={offices}
+          editor={user}
+          onSave={addEmployee}
+          onClose={() => setShowAdd(false)}
+        />
       )}
 
       {active.length === 0 && inactive.length === 0 && (
